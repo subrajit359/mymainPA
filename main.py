@@ -1,4 +1,4 @@
-import asyncio, os, logging, html, time, hashlib
+import asyncio, os, logging, html, time, hashlib, math
 from collections import deque, OrderedDict
 from datetime import datetime, timedelta, timezone
 import qrcode
@@ -1002,9 +1002,38 @@ async def admin_user_profile(call:CallbackQuery):
     uid=int(call.data.split(":",1)[1]);u=await admin_user(uid)
     if not u:await callback_answer(call, "User not found",show_alert=True);return
     action="Unban" if u['is_banned'] else "Ban"
-    kb=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=f"🚫 {action} user",callback_data=f"admban:{uid}:{0 if u['is_banned'] else 1}", style="primary")],[InlineKeyboardButton(text="👑 Toggle reseller",callback_data=f"admres:{uid}:{0 if u['is_reseller'] else 1}", style="primary")]])
+    kb=InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="➕ Add Balance",callback_data=f"admwallet:credit:{uid}",style="success"),
+         InlineKeyboardButton(text="➖ Deduct Balance",callback_data=f"admwallet:debit:{uid}",style="danger")],
+        [InlineKeyboardButton(text=f"🚫 {action} user",callback_data=f"admban:{uid}:{0 if u['is_banned'] else 1}", style="primary")],
+        [InlineKeyboardButton(text="👑 Toggle reseller",callback_data=f"admres:{uid}:{0 if u['is_reseller'] else 1}", style="primary")]
+    ])
     msg=(f"👤 <b>{html.escape(u['full_name'] or 'User')}</b>\nID: <code>{uid}</code>\nUsername: @{html.escape(u['username'] or '—')}\nWallet: ₹{u['wallet_balance']:.2f}\nReseller: {u['is_reseller']}\nBanned: {u['is_banned']}\nOrders: {u['orders']}\nPaid spend: ₹{u['spent']:.2f}\nJoined: {u['created_at']:%Y-%m-%d}")
     await call.message.answer(msg,reply_markup=kb);await callback_answer(call, )
+
+@dp.callback_query(F.data.startswith("admwallet:"))
+async def admin_user_wallet_action(call:CallbackQuery,state:FSMContext):
+    if not is_admin(call.from_user.id):
+        await callback_answer(call,"Admin only",show_alert=True);return
+    try:
+        _,action,uid_s=call.data.split(":",2)
+        uid=int(uid_s)
+        if action not in {"credit","debit"}:raise ValueError
+    except ValueError:
+        await callback_answer(call,"Invalid wallet action",show_alert=True);return
+    user=await admin_user(uid)
+    if not user:
+        await callback_answer(call,"User not found",show_alert=True);return
+    await state.set_state(AdminState.admin_input)
+    await state.update_data(admin_action=f"user_wallet_{action}",wallet_user_id=uid)
+    label="ADD" if action=="credit" else "DEDUCT"
+    await call.message.answer(
+        f"{'➕' if action=='credit' else '➖'} <b>{label} WALLET BALANCE</b>\n"
+        f"User: <b>{html.escape(user['full_name'] or 'User')}</b> · <code>{uid}</code>\n"
+        f"Current balance: <b>₹{user['wallet_balance']:.2f}</b>\n\n"
+        f"Send the amount in INR (numbers only). Use /cancel to stop."
+    )
+    await callback_answer(call)
 
 @dp.callback_query(F.data.startswith("admban:"))
 async def admin_ban_toggle(call:CallbackQuery):
@@ -1519,6 +1548,28 @@ async def admin_button_input(message:Message,state:FSMContext):
             balance=await adjust_wallet(int(uid_s),amount,message.from_user.id,"Admin button adjustment")
             if balance is None:await message.answer("User not found.")
             else:await admin_log(message.from_user.id,"WALLET_ADJUST",f"user={uid_s}, amount={amount}");await message.answer(f"✅ Wallet updated. New balance: ₹{balance:.2f}",reply_markup=admin_keyboard())
+        elif action in {"user_wallet_credit","user_wallet_debit"}:
+            amount=float(raw)
+            if not amount>0 or not math.isfinite(amount):
+                raise ValueError("Enter an amount greater than ₹0.")
+            uid=int(data["wallet_user_id"])
+            signed_amount=amount if action=="user_wallet_credit" else -amount
+            kind="CREDIT" if signed_amount>0 else "DEBIT"
+            balance=await adjust_wallet(uid,signed_amount,message.from_user.id,f"Admin {kind.lower()}")
+            if balance is None:
+                await message.answer("User not found.")
+            else:
+                await admin_log(message.from_user.id,f"WALLET_{kind}",f"user={uid}, amount={amount:.2f}")
+                await message.answer(
+                    f"✅ Wallet {'credited' if kind=='CREDIT' else 'debited'} successfully.\n"
+                    f"User ID: <code>{uid}</code>\n"
+                    f"Transaction: ₹{amount:.2f} ({kind})\n"
+                    f"New balance: <b>₹{balance:.2f}</b>",
+                    reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                        [InlineKeyboardButton(text="👤 View user profile",callback_data=f"admuser:{uid}")],
+                        [InlineKeyboardButton(text="👥 User management",callback_data="adm:users")]
+                    ])
+                )
         elif action=="reseller":
             uid=int(raw);u=await admin_user(uid)
             if not u:await message.answer("User not found. Send another ID.");return

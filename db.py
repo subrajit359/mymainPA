@@ -1,4 +1,5 @@
 import os, secrets
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from datetime import datetime, timezone, timedelta
 from sqlalchemy import BigInteger, Boolean, DateTime, ForeignKey, Integer, Numeric, String, Text, select, func, text, or_, delete, update, literal
 from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker
@@ -1039,14 +1040,28 @@ async def set_banned(user_id, enabled):
         u.is_banned=bool(enabled);await s.commit();return True
 
 async def adjust_wallet(user_id, amount, admin_id, note="Admin adjustment"):
+    """Apply a bounded, finite INR adjustment and write its ledger row atomically."""
+    try:
+        adjustment = Decimal(str(amount)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    except (InvalidOperation, TypeError, ValueError):
+        raise ValueError("Enter a valid wallet amount")
+    if not adjustment.is_finite() or adjustment == 0 or abs(adjustment) > Decimal("500000.00"):
+        raise ValueError("Wallet adjustment must be between ₹0.01 and ₹500,000.00")
+
     async with Session() as s:
         async with s.begin():
             u=await s.scalar(select(User).where(User.user_id==user_id).with_for_update())
             if not u:return None
-            new=round(float(u.wallet_balance or 0)+float(amount),2)
-            if new<0:raise ValueError("Wallet balance cannot become negative")
-            u.wallet_balance=new
-            s.add(WalletTransaction(user_id=user_id,amount=abs(amount),kind="CREDIT" if amount>=0 else "DEBIT",note=note,admin_id=admin_id))
+            current = Decimal(str(u.wallet_balance or 0))
+            new = (current + adjustment).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+            if new < 0:
+                raise ValueError("Wallet balance cannot become negative")
+            u.wallet_balance = new
+            s.add(WalletTransaction(
+                user_id=user_id, amount=abs(adjustment),
+                kind="CREDIT" if adjustment > 0 else "DEBIT",
+                note=str(note or "Admin adjustment")[:255], admin_id=admin_id
+            ))
             return new
 
 async def wallet_history(user_id, limit=10):
