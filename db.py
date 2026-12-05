@@ -238,6 +238,7 @@ async def init_db():
             "ALTER TABLE wallet_transactions ADD COLUMN IF NOT EXISTS reference_id VARCHAR(100)",
             "CREATE UNIQUE INDEX IF NOT EXISTS ux_wallet_transactions_reference ON wallet_transactions (reference_id) WHERE reference_id IS NOT NULL",
             "CREATE TABLE IF NOT EXISTS purchase_broadcasts (order_id VARCHAR(64) PRIMARY KEY, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW())",
+            "ALTER TABLE purchase_broadcasts ADD COLUMN IF NOT EXISTS status VARCHAR(16) NOT NULL DEFAULT 'SENT'",
             "ALTER TABLE products ADD COLUMN IF NOT EXISTS category VARCHAR(100) NOT NULL DEFAULT 'Other Products'",
             "ALTER TABLE products ADD COLUMN IF NOT EXISTS game VARCHAR(80) NOT NULL DEFAULT 'Free Fire'",
             "UPDATE products SET game = 'Free Fire' WHERE game IS NULL OR btrim(game) = ''",
@@ -1253,13 +1254,23 @@ async def broadcast_user_ids(resellers=False):
 
 
 async def claim_purchase_broadcast(order_id):
-    """Atomically reserve one public purchase announcement per completed order."""
+    """Claim a new/previously failed purchase announcement; SENT orders never repeat."""
     async with engine.begin() as conn:
-        result = await conn.execute(
-            text("INSERT INTO purchase_broadcasts (order_id) VALUES (:oid) ON CONFLICT (order_id) DO NOTHING RETURNING order_id"),
-            {"oid": str(order_id)},
-        )
+        result = await conn.execute(text("""
+            INSERT INTO purchase_broadcasts (order_id, status)
+            VALUES (:oid, 'SENDING')
+            ON CONFLICT (order_id) DO UPDATE SET status='SENDING'
+            WHERE purchase_broadcasts.status='FAILED'
+            RETURNING order_id
+        """), {"oid": str(order_id)})
         return result.scalar_one_or_none() is not None
+
+async def finish_purchase_broadcast(order_id, sent_count):
+    """Persist success only after Telegram accepted at least one recipient message."""
+    status = 'SENT' if int(sent_count or 0) > 0 else 'FAILED'
+    async with engine.begin() as conn:
+        await conn.execute(text("UPDATE purchase_broadcasts SET status=:status WHERE order_id=:oid"),
+                           {"status": status, "oid": str(order_id)})
 
 async def set_key_status(key_id, status):
     if status not in {"AVAILABLE","SOLD","EXPIRED"}:return False

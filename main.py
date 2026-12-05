@@ -18,7 +18,7 @@ from db import (init_db, close_db, is_user_banned, get_or_create_user, list_cate
                 admin_orders as db_admin_orders, admin_user, admin_users_overview, admin_users_page, set_banned, adjust_wallet, wallet_history, admin_stock_summary,
                 set_reseller, set_reseller_pricing, edit_product, deactivate_product, create_coupon, set_user_phone,
                 set_bot_setting, get_bot_settings, recent_admin_logs, admin_log, record_refund, refund_history, list_keys, user_order_stats, list_resellers, list_coupons, update_coupon, delete_coupon, set_product_maintenance, find_duplicate_stock_keys, remove_stock_key, delete_category_admin, delete_product_admin,
-                attach_referrer, award_referral_after_purchase, referral_stats, claim_referral_reward, add_referral_stock, health_check, admin_all_products, admin_all_plans, edit_plan_admin, deactivate_plan_admin, add_or_update_customer_plan, update_reseller_price_by_duration, bulk_customer_plan_prices, bulk_reseller_plan_prices, set_plan_adminshops_pid, claim_adminshops_generation, mark_adminshops_pending, complete_adminshops_order, refund_adminshops_pending, list_adminshops_pending_orders, broadcast_user_ids, claim_purchase_broadcast, rename_category_admin, category_products_admin, create_category_admin, add_plans_bulk, payment_reconciliation, search_catalog, list_games, create_game, rename_game, archive_game)
+                attach_referrer, award_referral_after_purchase, referral_stats, claim_referral_reward, add_referral_stock, health_check, admin_all_products, admin_all_plans, edit_plan_admin, deactivate_plan_admin, add_or_update_customer_plan, update_reseller_price_by_duration, bulk_customer_plan_prices, bulk_reseller_plan_prices, set_plan_adminshops_pid, claim_adminshops_generation, mark_adminshops_pending, complete_adminshops_order, refund_adminshops_pending, list_adminshops_pending_orders, broadcast_user_ids, claim_purchase_broadcast, finish_purchase_broadcast, rename_category_admin, category_products_admin, create_category_admin, add_plans_bulk, payment_reconciliation, search_catalog, list_games, create_game, rename_game, archive_game)
 from famgateway import create_qr as fam_create_qr, verify_payment as fam_verify_payment, close_famgateway_session
 
 logging.basicConfig(level=logging.INFO)
@@ -59,18 +59,18 @@ async def famgateway_payment_confirmed(order):
 
 
 async def broadcast_purchase_feedback(order, key_text, plan=None):
-    """Broadcast one masked purchase card to registered users, once per order."""
+    """Broadcast a masked purchase card once; failed zero-delivery attempts can retry."""
     if not order or not order.get("order_id") or not key_text:
         return
+    order_id = str(order["order_id"])
+    claimed = False
+    sent = 0
     try:
-        if not await claim_purchase_broadcast(order["order_id"]):
-            return
         plan = plan or (await get_plan(order["plan_id"]) if order.get("plan_id") else None)
         product_name = (plan or {}).get("product_name") or order.get("product_name") or "Panel"
         duration = order.get("duration") or (plan or {}).get("duration") or "—"
         customer = await get_user(order["user_id"])
         display_name = str((customer or {}).get("full_name") or "User").strip() or "User"
-        # Only expose a masked key suffix in the public feed.
         clean_key = str(key_text).strip().splitlines()[0] if key_text else ""
         suffix = clean_key[-3:] if clean_key else "***"
         masked_key = "*" * 22 + suffix
@@ -85,7 +85,7 @@ async def broadcast_purchase_feedback(order, key_text, plan=None):
             f"🔑 <b>ᴋᴇʏ:</b> <code>{html.escape(masked_key)}</code>\n"
             f"🕒 <b>ᴅᴇʟɪᴠᴇʀᴇᴅ:</b> {delivered_at}\n"
             "━━━━━━━━━━━━━━━━━━\n"
-            "💎 <b>ᴛʜᴀɴᴋ ʏᴏᴜ ꜰᴏʀ ᴄʜᴏᴏꜱɪɴɢ ᴘᴀɴᴇʟ ᴀʀᴍʏ!</b>"
+            "💎 <b>ᴛʜᴀɴᴋ ʏᴏᴜ ꜰᴏʀ ᴄʜᴏᴏꜱɪɴɢ ᴘᴀɴᴇʟ ᴀʀᴍʏ!"
         )
         product_id = (plan or {}).get("product_id")
         markup = None
@@ -94,15 +94,33 @@ async def broadcast_purchase_feedback(order, key_text, plan=None):
                 text="🛒 BUY THIS PANEL", callback_data=f"product:{int(product_id)}", style="success"
             )]])
         recipients = await broadcast_user_ids()
+        if not recipients:
+            log.warning("Purchase feed has no registered recipients for order %s", order_id)
+            return
+        # Claim only after all local data is prepared. A previous zero-send failure is retryable.
+        if not await claim_purchase_broadcast(order_id):
+            log.info("Purchase feed already sent/in progress for order %s", order_id)
+            return
+        claimed = True
+        failed = 0
         for user_id in recipients:
             try:
                 await bot.send_message(user_id, text_msg, reply_markup=markup)
+                sent += 1
                 await asyncio.sleep(0.035)
             except Exception as exc:
-                # A blocked bot or deactivated account should not stop the broadcast.
-                log.info("Purchase feed delivery skipped for user %s: %s", user_id, type(exc).__name__)
+                failed += 1
+                log.info("Purchase feed delivery failed for user %s (order %s): %s", user_id, order_id, type(exc).__name__)
+        await finish_purchase_broadcast(order_id, sent)
+        claimed = False
+        log.info("Purchase feed finished for order %s: sent=%s failed=%s total=%s", order_id, sent, failed, len(recipients))
     except Exception:
-        log.exception("Purchase feedback broadcast failed for order %s", order.get("order_id"))
+        log.exception("Purchase feedback broadcast failed for order %s", order_id)
+        if claimed:
+            try:
+                await finish_purchase_broadcast(order_id, 0)
+            except Exception:
+                log.exception("Could not release failed purchase feed claim for order %s", order_id)
 
 
 async def deliver_famgateway_order(order):
@@ -259,6 +277,7 @@ def admin_keyboard():
         [InlineKeyboardButton(text="💳 Payments",callback_data="adm:payments", style="success")],
         [InlineKeyboardButton(text="👑 Resellers",callback_data="adm:resellers", style="primary"),InlineKeyboardButton(text="📢 Broadcast",callback_data="adm:broadcast", style="primary")],
         [InlineKeyboardButton(text="🎟️ Coupons",callback_data="adm:coupons", style="primary"),InlineKeyboardButton(text="⚙️ Settings",callback_data="adm:settings", style="primary")],
+        [InlineKeyboardButton(text="⏳ Pending Orders",callback_data="adm:pendingorders", style="warning"),InlineKeyboardButton(text="🧾 Payment Check",callback_data="adm:paymentcheck", style="success")],
         [InlineKeyboardButton(text="📜 Admin Logs",callback_data="adm:logs", style="primary")],
     ])
 
@@ -1006,7 +1025,17 @@ async def admin_menu(call:CallbackQuery,state:FSMContext):
     if not is_admin(call.from_user.id):await callback_answer(call, "Admin access required.",show_alert=True);return
     await state.clear()
     section=call.data.split(":",1)[1]
-    if section=="dashboard":
+    if section=="pendingorders":
+        await callback_answer(call)
+        await show_adminshops_pending_orders(call.message)
+        return
+    elif section=="paymentcheck":
+        await state.set_state(AdminState.admin_input)
+        await state.update_data(admin_action="paymentcheck_order_id")
+        await call.message.answer("🧾 <b>Payment Check</b>\nSend the order ID to verify its FamGateway payment status.\n\nSend /cancel to stop.")
+        await callback_answer(call)
+        return
+    elif section=="dashboard":
         d=await dashboard_stats()
         msg=("📊 <b>Dashboard</b>\n\n" f"👥 Customers & users: {d['users']}\n👑 Resellers: {d['resellers']}\n📦 Orders: {d['orders']}\n✅ Paid orders: {d['paid']}\n⏳ Pending / review: {d['pending']}\n💰 Lifetime revenue: ₹{d['revenue']:.2f}\n📅 Today: ₹{d['today_revenue']:.2f} ({d['today_orders']} sales)\n🔑 Available keys: {d['stock']}\n📤 Sold keys: {d['sold_stock']}")
     elif section=="users":
@@ -1730,7 +1759,30 @@ async def admin_button_input(message:Message,state:FSMContext):
         return
     data=await state.get_data();action=data.get("admin_action")
     try:
-        if action=="game_create":
+        if action=="paymentcheck_order_id":
+            order_id=raw.strip()
+            order=await get_order(order_id)
+            if not order:
+                await message.answer("❌ Order not found. Send another order ID, or /cancel to stop.")
+                return
+            if order.get("payment_method") not in ("FAM", "FAM_TOPUP"):
+                await state.clear()
+                await message.answer(f"🧾 <b>{html.escape(order_id)}</b>\nLocal status: {html.escape(str(order.get('status') or 'UNKNOWN'))}\nPayment method: {html.escape(str(order.get('payment_method') or 'UNKNOWN'))}\nThis is not a FamGateway UPI QR order.",reply_markup=admin_keyboard())
+                return
+            is_paid,status,paid=await famgateway_payment_confirmed(order)
+            await state.clear()
+            await message.answer(
+                f"🧾 <b>PAYMENT CHECK</b>\n\nOrder ID: <code>{html.escape(order_id)}</code>\n"
+                f"Local status: {html.escape(str(order.get('status') or 'UNKNOWN'))}\n"
+                f"Provider status: {html.escape(str(status))}\n"
+                f"Verified paid: {'YES' if is_paid else 'NO'}\n"
+                f"Paid amount: ₹{paid:.2f}\nOrder amount: ₹{float(order.get('amount_inr') or 0):.2f}",
+                reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                    [InlineKeyboardButton(text="⏳ Pending Orders",callback_data="adm:pendingorders",style="primary")],
+                    [InlineKeyboardButton(text="🏠 Admin Menu",callback_data="stk:admin",style="primary")]
+                ])
+            )
+        elif action=="game_create":
             ok=await create_game(raw)
             if ok: await admin_log(message.from_user.id,"GAME_CREATE",raw)
             await message.answer("✅ Game created. It is now available in the shop." if ok else "❌ Invalid name or a game with that name already exists.",reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="📦 Products",callback_data="adm:products")]]))
