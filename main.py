@@ -91,7 +91,7 @@ async def broadcast_purchase_feedback(order, key_text, plan=None):
         markup = None
         if product_id:
             markup = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(
-                text="🛒 BUY THIS PANEL", callback_data=f"feedproduct:{int(product_id)}", style="success"
+                text="🛒 BUY THIS PANEL", callback_data=f"feedproduct:{int(product_id)}"
             )]])
         recipients = await broadcast_user_ids()
         if not recipients:
