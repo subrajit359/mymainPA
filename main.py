@@ -85,7 +85,7 @@ async def broadcast_purchase_feedback(order, key_text, plan=None):
             f"🔑 <b>ᴋᴇʏ:</b> <code>{html.escape(masked_key)}</code>\n"
             f"🕒 <b>ᴅᴇʟɪᴠᴇʀᴇᴅ:</b> {delivered_at}\n"
             "━━━━━━━━━━━━━━━━━━\n"
-            "💎 <b>ᴛʜᴀɴᴋ ʏᴏᴜ ꜰᴏʀ ᴄʜᴏᴏꜱɪɴɢ ᴘᴀɴᴇʟ ᴀʀᴍʏ!"
+            "💎 <b>ᴛʜᴀɴᴋ ʏᴏᴜ ꜰᴏʀ ᴄʜᴏᴏꜱɪɴɢ ᴘᴀɴᴇʟ ᴀʀᴍʏ!</b>"
         )
         product_id = (plan or {}).get("product_id")
         markup = None
@@ -110,7 +110,7 @@ async def broadcast_purchase_feedback(order, key_text, plan=None):
                 await asyncio.sleep(0.035)
             except Exception as exc:
                 failed += 1
-                log.info("Purchase feed delivery failed for user %s (order %s): %s", user_id, order_id, type(exc).__name__)
+                log.warning("Purchase feed delivery failed for user %s (order %s): %s", user_id, order_id, str(exc))
         await finish_purchase_broadcast(order_id, sent)
         claimed = False
         log.info("Purchase feed finished for order %s: sent=%s failed=%s total=%s", order_id, sent, failed, len(recipients))
