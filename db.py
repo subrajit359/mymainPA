@@ -90,6 +90,7 @@ class ProductPlan(Base):
     reseller_price_inr: Mapped[float] = mapped_column(Numeric(10,2), default=0)
     reseller_price_usd: Mapped[float] = mapped_column(Numeric(10,2), default=0)
     active: Mapped[bool] = mapped_column(Boolean, default=True)
+    adminshops_pid: Mapped[str | None] = mapped_column(String(80), nullable=True)
 
 class KeyStock(Base):
     __tablename__ = "key_stock"
@@ -169,7 +170,7 @@ class Order(Base):
     user_id: Mapped[int] = mapped_column(ForeignKey("users.user_id"), index=True)
     product_id: Mapped[int | None] = mapped_column(ForeignKey("products.id"), nullable=True)
     amount_inr: Mapped[float] = mapped_column(Numeric(10,2))
-    status: Mapped[str] = mapped_column(String(16), default="PENDING", index=True)
+    status: Mapped[str] = mapped_column(String(32), default="PENDING", index=True)
     key_text: Mapped[str | None] = mapped_column(Text)
     cashfree_payment_link: Mapped[str | None] = mapped_column(Text)  # retained for legacy order history
     famgateway_order_id: Mapped[str | None] = mapped_column(String(80))
@@ -181,6 +182,8 @@ class Order(Base):
     duration: Mapped[str] = mapped_column(String(80), default="1 Day")
     quantity: Mapped[int] = mapped_column(Integer, default=1)
     payment_method: Mapped[str] = mapped_column(String(20), default="FAM")
+    adminshops_request_key: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    adminshops_note: Mapped[str | None] = mapped_column(Text, nullable=True)
 
 async def init_db():
     async with engine.begin() as conn:
@@ -234,11 +237,17 @@ async def init_db():
             "ALTER TABLE users ADD COLUMN IF NOT EXISTS referral_rewarded BOOLEAN NOT NULL DEFAULT FALSE",
             "ALTER TABLE wallet_transactions ADD COLUMN IF NOT EXISTS reference_id VARCHAR(100)",
             "CREATE UNIQUE INDEX IF NOT EXISTS ux_wallet_transactions_reference ON wallet_transactions (reference_id) WHERE reference_id IS NOT NULL",
+            "CREATE TABLE IF NOT EXISTS purchase_broadcasts (order_id VARCHAR(64) PRIMARY KEY, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW())",
             "ALTER TABLE products ADD COLUMN IF NOT EXISTS category VARCHAR(100) NOT NULL DEFAULT 'Other Products'",
             "ALTER TABLE products ADD COLUMN IF NOT EXISTS game VARCHAR(80) NOT NULL DEFAULT 'Free Fire'",
             "UPDATE products SET game = 'Free Fire' WHERE game IS NULL OR btrim(game) = ''",
             "CREATE INDEX IF NOT EXISTS ix_products_active_game_category_id ON products (active, game, category, id)",
             "ALTER TABLE products ADD COLUMN IF NOT EXISTS maintenance BOOLEAN NOT NULL DEFAULT FALSE",
+            "ALTER TABLE product_plans ADD COLUMN IF NOT EXISTS adminshops_pid VARCHAR(80)",
+            "ALTER TABLE orders ADD COLUMN IF NOT EXISTS adminshops_request_key VARCHAR(100)",
+            "ALTER TABLE orders ADD COLUMN IF NOT EXISTS adminshops_note TEXT",
+            "ALTER TABLE orders ALTER COLUMN status TYPE VARCHAR(32)",
+            "UPDATE orders SET status = 'ADMINSHOPS_PENDING', adminshops_note = COALESCE(adminshops_note, 'Recovered after bot restart; reconcile supplier request before retrying.') WHERE status = 'ADMINSHOPS_PROCESSING'",
             "ALTER TABLE key_stock ADD COLUMN IF NOT EXISTS plan_id INTEGER REFERENCES product_plans(id)",
             # One order may contain multiple keys; order_id must therefore be non-unique on key_stock.
             "ALTER TABLE key_stock DROP CONSTRAINT IF EXISTS key_stock_order_id_key",
@@ -495,6 +504,7 @@ async def get_plan(plan_id, include_stock=False):
             "price_usd": float(pl.price_usd),
             "reseller_price_inr": float(pl.reseller_price_inr),
             "reseller_price_usd": float(pl.reseller_price_usd), "stock": int(stock or 0),
+            "adminshops_pid": pl.adminshops_pid,
         }
 
 async def create_order(user_id, plan_id, amount, quantity=1, payment_method="FAM"):
@@ -518,7 +528,7 @@ async def create_order(user_id, plan_id, amount, quantity=1, payment_method="FAM
 async def get_order(order_id):
     async with Session() as s:
         o=await s.get(Order,order_id)
-        return {"order_id":o.order_id,"user_id":o.user_id,"product_id":o.product_id,"plan_id":o.plan_id,"duration":o.duration,"quantity":o.quantity,"amount_inr":float(o.amount_inr),"status":o.status,"payment_method":o.payment_method,"cashfree_payment_link":o.cashfree_payment_link,"famgateway_order_id":o.famgateway_order_id,"created_at":o.created_at,"expires_at":o.expires_at} if o else None
+        return {"order_id":o.order_id,"user_id":o.user_id,"product_id":o.product_id,"plan_id":o.plan_id,"duration":o.duration,"quantity":o.quantity,"amount_inr":float(o.amount_inr),"status":o.status,"payment_method":o.payment_method,"cashfree_payment_link":o.cashfree_payment_link,"famgateway_order_id":o.famgateway_order_id,"created_at":o.created_at,"expires_at":o.expires_at,"adminshops_request_key":o.adminshops_request_key,"adminshops_note":o.adminshops_note} if o else None
 
 async def set_famgateway_order_id(order_id, famgateway_order_id):
     async with Session() as s:
@@ -643,6 +653,80 @@ async def credit_wallet_for_no_stock(order_id):
                                     note=f"Automatic no-stock refund {order_id}",admin_id=None,reference_id=f"ORDER_REFUND:{order_id}"))
             order.status="REFUNDED"
             return {"credited":True,"user_id":order.user_id,"amount":amount}
+
+async def set_plan_adminshops_pid(plan_id, pid):
+    pid = (str(pid).strip() if pid is not None else "")
+    if pid and (not pid.isdigit() or int(pid) <= 0 or len(pid) > 80):
+        raise ValueError("PID must be a positive numeric AdminShops product ID, or 0 to clear it.")
+    async with Session() as s:
+        pl = await s.get(ProductPlan, int(plan_id))
+        if not pl:
+            return False
+        pl.adminshops_pid = pid or None
+        await s.commit()
+        return True
+
+async def claim_adminshops_generation(order_id, request_key):
+    async with Session() as s:
+        async with s.begin():
+            o = await s.scalar(select(Order).where(Order.order_id == order_id).with_for_update())
+            if not o or o.status != "PAID_NO_STOCK":
+                return False
+            o.status = "ADMINSHOPS_PROCESSING"
+            o.adminshops_request_key = str(request_key)[:100]
+            o.adminshops_note = "Supplier generation request submitted"
+            return True
+
+async def mark_adminshops_pending(order_id, request_key, note):
+    async with Session() as s:
+        async with s.begin():
+            o = await s.scalar(select(Order).where(Order.order_id == order_id).with_for_update())
+            if not o or o.status not in ("PAID_NO_STOCK", "ADMINSHOPS_PROCESSING", "ADMINSHOPS_PENDING"):
+                return False
+            o.status = "ADMINSHOPS_PENDING"
+            o.adminshops_request_key = str(request_key)[:100]
+            o.adminshops_note = str(note or "Awaiting supplier reconciliation")[:2000]
+            return True
+
+async def complete_adminshops_order(order_id, key_text, admin_id=None):
+    key_text = str(key_text or "").strip()
+    if not key_text:
+        raise ValueError("Key cannot be empty")
+    async with Session() as s:
+        async with s.begin():
+            o = await s.scalar(select(Order).where(Order.order_id == order_id).with_for_update())
+            if not o or o.status not in ("ADMINSHOPS_PENDING", "ADMINSHOPS_PROCESSING"):
+                return None
+            o.key_text = key_text
+            o.status = "PAID"
+            o.adminshops_note = f"Manually completed by admin {admin_id}" if admin_id else "Completed"
+            o.paid_at = datetime.now(timezone.utc)
+            return {"user_id": o.user_id, "key_text": key_text, "plan_id": o.plan_id, "duration": o.duration, "quantity": o.quantity}
+
+async def refund_adminshops_pending(order_id, admin_id):
+    async with Session() as s:
+        async with s.begin():
+            o = await s.scalar(select(Order).where(Order.order_id == order_id).with_for_update())
+            if not o or o.status != "ADMINSHOPS_PENDING":
+                return None
+            user = await s.scalar(select(User).where(User.user_id == o.user_id).with_for_update())
+            if not user:
+                raise ValueError("Customer account not found")
+            existing = await s.scalar(select(WalletTransaction.id).where(WalletTransaction.reference_id == f"ORDER_REFUND:{order_id}"))
+            if existing:
+                o.status = "REFUNDED"
+                return {"credited": False, "user_id": o.user_id, "amount": float(o.amount_inr)}
+            amount = round(float(o.amount_inr), 2)
+            user.wallet_balance = round(float(user.wallet_balance or 0) + amount, 2)
+            s.add(WalletTransaction(user_id=o.user_id, amount=amount, kind="CREDIT", note=f"AdminShops pending refund {order_id}", admin_id=admin_id, reference_id=f"ORDER_REFUND:{order_id}"))
+            o.status = "REFUNDED"
+            o.adminshops_note = f"Refunded by admin {admin_id}"
+            return {"credited": True, "user_id": o.user_id, "amount": amount}
+
+async def list_adminshops_pending_orders(limit=50):
+    async with Session() as s:
+        rows = (await s.execute(select(Order, User, Product, ProductPlan).join(User, User.user_id == Order.user_id).outerjoin(Product, Product.id == Order.product_id).outerjoin(ProductPlan, ProductPlan.id == Order.plan_id).where(Order.status == "ADMINSHOPS_PENDING").order_by(Order.created_at.asc()).limit(max(1, min(int(limit), 100))))).all()
+        return [{"order_id":o.order_id,"user_id":o.user_id,"username":u.username,"full_name":u.full_name,"amount_inr":float(o.amount_inr),"payment_method":o.payment_method,"duration":o.duration,"quantity":o.quantity,"product_name":p.name if p else "Product","adminshops_pid":pl.adminshops_pid if pl else None,"request_key":o.adminshops_request_key,"note":o.adminshops_note,"created_at":o.created_at} for o,u,p,pl in rows]
 
 async def add_referral_stock(reward_type, keys):
     reward_type=(reward_type or "").strip().upper()
@@ -1166,6 +1250,16 @@ async def broadcast_user_ids(resellers=False):
         stmt=select(User.user_id).where(User.is_banned==False)
         if resellers:stmt=stmt.where(User.is_reseller==True)
         return list((await s.scalars(stmt)).all())
+
+
+async def claim_purchase_broadcast(order_id):
+    """Atomically reserve one public purchase announcement per completed order."""
+    async with engine.begin() as conn:
+        result = await conn.execute(
+            text("INSERT INTO purchase_broadcasts (order_id) VALUES (:oid) ON CONFLICT (order_id) DO NOTHING RETURNING order_id"),
+            {"oid": str(order_id)},
+        )
+        return result.scalar_one_or_none() is not None
 
 async def set_key_status(key_id, status):
     if status not in {"AVAILABLE","SOLD","EXPIRED"}:return False

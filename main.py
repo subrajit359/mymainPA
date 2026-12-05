@@ -1,4 +1,5 @@
-import asyncio, os, logging, html, time, hashlib, math
+import asyncio, os, logging, html, time, hashlib, math, uuid
+import aiohttp
 from collections import deque, OrderedDict
 from datetime import datetime, timedelta, timezone
 import qrcode
@@ -17,7 +18,7 @@ from db import (init_db, close_db, is_user_banned, get_or_create_user, list_cate
                 admin_orders as db_admin_orders, admin_user, admin_users_overview, admin_users_page, set_banned, adjust_wallet, wallet_history, admin_stock_summary,
                 set_reseller, set_reseller_pricing, edit_product, deactivate_product, create_coupon, set_user_phone,
                 set_bot_setting, get_bot_settings, recent_admin_logs, admin_log, record_refund, refund_history, list_keys, user_order_stats, list_resellers, list_coupons, update_coupon, delete_coupon, set_product_maintenance, find_duplicate_stock_keys, remove_stock_key, delete_category_admin, delete_product_admin,
-                attach_referrer, award_referral_after_purchase, referral_stats, claim_referral_reward, add_referral_stock, health_check, admin_all_products, admin_all_plans, edit_plan_admin, deactivate_plan_admin, add_or_update_customer_plan, update_reseller_price_by_duration, bulk_customer_plan_prices, bulk_reseller_plan_prices, rename_category_admin, category_products_admin, create_category_admin, add_plans_bulk, payment_reconciliation, search_catalog, list_games, create_game, rename_game, archive_game)
+                attach_referrer, award_referral_after_purchase, referral_stats, claim_referral_reward, add_referral_stock, health_check, admin_all_products, admin_all_plans, edit_plan_admin, deactivate_plan_admin, add_or_update_customer_plan, update_reseller_price_by_duration, bulk_customer_plan_prices, bulk_reseller_plan_prices, set_plan_adminshops_pid, claim_adminshops_generation, mark_adminshops_pending, complete_adminshops_order, refund_adminshops_pending, list_adminshops_pending_orders, broadcast_user_ids, claim_purchase_broadcast, rename_category_admin, category_products_admin, create_category_admin, add_plans_bulk, payment_reconciliation, search_catalog, list_games, create_game, rename_game, archive_game)
 from famgateway import create_qr as fam_create_qr, verify_payment as fam_verify_payment, close_famgateway_session
 
 logging.basicConfig(level=logging.INFO)
@@ -57,6 +58,53 @@ async def famgateway_payment_confirmed(order):
     return await fam_verify_payment(fam_order_id, order["amount_inr"])
 
 
+async def broadcast_purchase_feedback(order, key_text, plan=None):
+    """Broadcast one masked purchase card to registered users, once per order."""
+    if not order or not order.get("order_id") or not key_text:
+        return
+    try:
+        if not await claim_purchase_broadcast(order["order_id"]):
+            return
+        plan = plan or (await get_plan(order["plan_id"]) if order.get("plan_id") else None)
+        product_name = (plan or {}).get("product_name") or order.get("product_name") or "Panel"
+        duration = order.get("duration") or (plan or {}).get("duration") or "—"
+        customer = await get_user(order["user_id"])
+        display_name = str((customer or {}).get("full_name") or "User").strip() or "User"
+        # Only expose a masked key suffix in the public feed.
+        clean_key = str(key_text).strip().splitlines()[0] if key_text else ""
+        suffix = clean_key[-3:] if clean_key else "***"
+        masked_key = "*" * 22 + suffix
+        delivered_at = datetime.now(timezone(timedelta(hours=5, minutes=30))).strftime("%Y-%m-%d %H:%M:%S")
+        text_msg = (
+            "🔔 <b>ᴘᴜʀᴄʜᴀꜱᴇ ᴄᴏɴꜰɪʀᴍᴇᴅ</b>\n"
+            "━━━━━━━━━━━━━━━━━━\n"
+            f"👤 <b>ᴄᴜꜱᴛᴏᴍᴇʀ:</b> {html.escape(display_name)}\n"
+            f"📦 <b>ᴘᴀɴᴇʟ:</b> {html.escape(str(product_name))}\n"
+            f"⏳ <b>ᴘʟᴀɴ ᴅᴜʀᴀᴛɪᴏɴ:</b> {html.escape(str(duration))}\n"
+            "━━━━━━━━━━━━━━━━━━\n"
+            f"🔑 <b>ᴋᴇʏ:</b> <code>{html.escape(masked_key)}</code>\n"
+            f"🕒 <b>ᴅᴇʟɪᴠᴇʀᴇᴅ:</b> {delivered_at}\n"
+            "━━━━━━━━━━━━━━━━━━\n"
+            "💎 <b>ᴛʜᴀɴᴋ ʏᴏᴜ ꜰᴏʀ ᴄʜᴏᴏꜱɪɴɢ ᴘᴀɴᴇʟ ᴀʀᴍʏ!</b>"
+        )
+        product_id = (plan or {}).get("product_id")
+        markup = None
+        if product_id:
+            markup = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(
+                text="🛒 BUY THIS PANEL", callback_data=f"product:{int(product_id)}", style="success"
+            )]])
+        recipients = await broadcast_user_ids()
+        for user_id in recipients:
+            try:
+                await bot.send_message(user_id, text_msg, reply_markup=markup)
+                await asyncio.sleep(0.035)
+            except Exception as exc:
+                # A blocked bot or deactivated account should not stop the broadcast.
+                log.info("Purchase feed delivery skipped for user %s: %s", user_id, type(exc).__name__)
+    except Exception:
+        log.exception("Purchase feedback broadcast failed for order %s", order.get("order_id"))
+
+
 async def deliver_famgateway_order(order):
     """Deliver or credit a server-verified FamGateway payment exactly once."""
     order_id = order["order_id"]
@@ -66,6 +114,8 @@ async def deliver_famgateway_order(order):
             await bot.send_message(order["user_id"], f"✅ <b>Wallet Top-up Successful!</b>\n\n💰 ₹{credited['amount']:.2f} has been added to your wallet.")
         return
     if order.get("status") == "PAID_NO_STOCK":
+        if await adminshops_generate_for_order(order):
+            return
         refund = await credit_wallet_for_no_stock(order_id)
         if refund and refund.get("credited"):
             text, kb = no_stock_refund_message(refund["amount"])
@@ -75,8 +125,12 @@ async def deliver_famgateway_order(order):
     if result and result.get("key_text"):
         plan = await get_plan(order["plan_id"]) if order.get("plan_id") else None
         await bot.send_message(order["user_id"], success_message(plan["product_name"] if plan else "Product", order["duration"], order["quantity"], result["key_text"]))
+        await broadcast_purchase_feedback({**order, **result}, result["key_text"], plan)
         await notify_referral_reward(order["user_id"])
     elif result and not result.get("key_text") and not result.get("already_paid"):
+        latest = await get_order(order_id)
+        if latest and await adminshops_generate_for_order(latest):
+            return
         refund = await credit_wallet_for_no_stock(order_id)
         if refund and refund.get("credited"):
             text, kb = no_stock_refund_message(refund["amount"])
@@ -562,6 +616,130 @@ def no_stock_refund_message(amount):
           "Please check back later or contact admin.")
     return text, InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="📞 Contact Admin",url="https://t.me/subro98")]])
 
+def pending_order_message(order):
+    text=("⏳ <b>Order Processing</b>\n\n"
+          "Your payment has been received successfully, but your order is still being processed.\n\n"
+          f"Order ID: <code>{html.escape(str(order['order_id']))}</code>\n"
+          "Status: <b>Pending — Awaiting confirmation</b>\n\n"
+          "Please contact our Admin if you need any assistance. You will receive your key once the order is completed.")
+    kb=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="📞 Contact Admin",url="https://t.me/subro98")]])
+    return text,kb
+
+async def adminshops_generate_for_order(order):
+    """Local stock is always checked first by the existing fulfillment path."""
+    plan=await get_plan(order.get("plan_id")) if order.get("plan_id") else None
+    pid=str((plan or {}).get("adminshops_pid") or "").strip()
+    if not pid:
+        return False
+    request_key=f"panelarmy-{order['order_id']}"
+    claimed=await claim_adminshops_generation(order["order_id"],request_key)
+    if not claimed:
+        latest=await get_order(order["order_id"])
+        if latest and latest.get("status")=="ADMINSHOPS_PENDING":
+            text,kb=pending_order_message(latest); await bot.send_message(latest["user_id"],text,reply_markup=kb)
+        return True
+    token=os.getenv("ADMINSHOPS_API_TOKEN","").strip()
+    if not token:
+        await mark_adminshops_pending(order["order_id"],request_key,"ADMINSHOPS_API_TOKEN is not configured in Railway")
+        latest=await get_order(order["order_id"]); text,kb=pending_order_message(latest)
+        await bot.send_message(order["user_id"],text,reply_markup=kb)
+        await notify_adminshops_pending(latest, "API token missing")
+        return True
+    payload={"product_id":int(pid),"quantity":int(order.get("quantity") or 1),"idempotency_key":request_key}
+    try:
+        timeout=aiohttp.ClientTimeout(total=25)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.post("https://adminshops.com/api/v1/generate",headers={"Authorization":f"Bearer {token}","Accept":"application/json"},json=payload) as response:
+                try: data=await response.json(content_type=None)
+                except Exception: data={}
+                if not isinstance(data,dict): data={}
+                if response.status>=400:
+                    err=data.get("error")
+                    note=err.get("message") if isinstance(err,dict) else err
+                    note=str(note or f"AdminShops HTTP {response.status}")
+                    # Any 5xx response is treated as ambiguous; keep funds and order pending.
+                    await mark_adminshops_pending(order["order_id"],request_key,note)
+                    latest=await get_order(order["order_id"]); text,kb=pending_order_message(latest)
+                    await bot.send_message(order["user_id"],text,reply_markup=kb); await notify_adminshops_pending(latest,note)
+                    return True
+    except Exception as exc:
+        note=f"Supplier request outcome unknown: {type(exc).__name__}. Reconcile before retrying."
+        await mark_adminshops_pending(order["order_id"],request_key,note)
+        latest=await get_order(order["order_id"]); text,kb=pending_order_message(latest)
+        await bot.send_message(order["user_id"],text,reply_markup=kb); await notify_adminshops_pending(latest,note)
+        return True
+    # AdminShops may return keys directly OR create a Glory launch. A launch is
+    # not a license key: keep the order pending and reconcile it via /glory.
+    result_data=data.get("data") if isinstance(data.get("data"),dict) else {}
+    raw_keys=result_data.get("keys", data.get("keys", []))
+    keys=[]
+    if isinstance(raw_keys,list):
+        for item in raw_keys:
+            if isinstance(item,(str,int)) and str(item).strip():
+                keys.append(str(item).strip())
+            elif isinstance(item,dict):
+                for field in ("key", "license", "license_key", "key_text", "value"):
+                    if item.get(field):
+                        keys.append(str(item[field]).strip())
+                        break
+    qty=int(order.get("quantity") or 1)
+    if data.get("ok") is True and len(keys)>=qty:
+        completed=await complete_adminshops_order(order["order_id"],"\n".join(keys[:qty]),None)
+        if completed:
+            latest_plan=await get_plan(completed["plan_id"]) if completed.get("plan_id") else plan
+            await bot.send_message(completed["user_id"],success_message(latest_plan["product_name"] if latest_plan else "Product",completed["duration"],completed["quantity"],completed["key_text"]))
+            await broadcast_purchase_feedback(completed, completed["key_text"], latest_plan)
+            await notify_referral_reward(completed["user_id"])
+        return True
+
+    launch=result_data.get("launch") if isinstance(result_data.get("launch"),dict) else data.get("launch")
+    if data.get("ok") is True and isinstance(launch,dict):
+        launch_id=launch.get("id")
+        guild_id=str(launch.get("guild_id") or "").strip()
+        launch_state=str(launch.get("state") or "pending")
+        detail=(f"AdminShops accepted generation as a Glory launch. "
+                f"Launch ID: {launch_id or 'unknown'}; state: {launch_state}; "
+                f"guild_id: {guild_id or 'not returned'}. No license keys were returned.")
+        # Read-only status lookup. Never issue another /generate request here.
+        if guild_id:
+            try:
+                async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as session:
+                    async with session.get("https://adminshops.com/api/v1/glory",
+                        headers={"Authorization":f"Bearer {token}","Accept":"application/json"},
+                        params={"guild_id":guild_id}) as glory_response:
+                        try: glory_data=await glory_response.json(content_type=None)
+                        except Exception: glory_data={}
+                if isinstance(glory_data,dict) and glory_data.get("ok") is True:
+                    glory_launch=glory_data.get("data") if isinstance(glory_data.get("data"),dict) else {}
+                    detail += f" Glory check: valid={glory_launch.get('valid', 'unknown')}; {str(glory_launch.get('message') or '')[:300]}"
+            except Exception as exc:
+                detail += f" Glory status lookup unavailable ({type(exc).__name__}); check manually."
+        await mark_adminshops_pending(order["order_id"],request_key,detail)
+        latest=await get_order(order["order_id"]); text,kb=pending_order_message(latest)
+        await bot.send_message(order["user_id"],text,reply_markup=kb)
+        await notify_adminshops_pending(latest,detail)
+        return True
+
+    err=data.get("error")
+    note=err.get("message") if isinstance(err,dict) else err
+    note=str(note or "AdminShops did not return keys or a launch object. Check supplier dashboard before resolving; do not retry automatically.")
+    await mark_adminshops_pending(order["order_id"],request_key,note)
+    latest=await get_order(order["order_id"]); text,kb=pending_order_message(latest)
+    await bot.send_message(order["user_id"],text,reply_markup=kb); await notify_adminshops_pending(latest,note)
+    return True
+
+async def notify_adminshops_pending(order,note):
+    if not order:return
+    msg=("⚠️ <b>AdminShops Order Pending</b>\n\n"
+         f"Order: <code>{html.escape(str(order['order_id']))}</code>\n"
+         f"Customer ID: <code>{order['user_id']}</code>\n"
+         f"Amount: ₹{float(order['amount_inr']):.2f}\n"
+         f"Payment: {html.escape(str(order['payment_method']))}\n"
+         f"Reason: {html.escape(str(note))}\n\nUse /pendingorders to resolve this order.")
+    for admin_id in ADMIN_IDS:
+        try: await bot.send_message(admin_id,msg)
+        except Exception: log.exception("Could not notify admin about pending AdminShops order")
+
 
 async def notify_referral_reward(referred_user_id):
     reward=await award_referral_after_purchase(referred_user_id)
@@ -589,6 +767,9 @@ async def wallet_pay(call:CallbackQuery):
             await call.message.answer("ℹ️ This wallet purchase request was already processed. No additional amount was charged.")
             return
         if result.get("no_stock"):
+            latest=await get_order(result["order_id"])
+            if latest and await adminshops_generate_for_order(latest):
+                return
             refund=await credit_wallet_for_no_stock(result["order_id"])
             if refund and refund.get("credited"):
                 text,kb=no_stock_refund_message(refund["amount"])
@@ -597,6 +778,9 @@ async def wallet_pay(call:CallbackQuery):
                 await call.message.answer("Your wallet payment was already returned.")
         else:
             await call.message.answer(success_message(result['product_name'],result['duration'],result['quantity'],result['key_text']))
+            wallet_order = await get_order(result.get("order_id")) if result.get("order_id") else None
+            if wallet_order:
+                await broadcast_purchase_feedback({**wallet_order, **result}, result['key_text'])
             await notify_referral_reward(call.from_user.id)
     except ValueError as e:
         await call.message.answer(f"❌ {html.escape(str(e))}")
@@ -1352,17 +1536,29 @@ async def ac_plan_detail(call:CallbackQuery):
             [InlineKeyboardButton(text="✏️ Edit customer price",callback_data=f"ac:planeditcustomer:{pid}",style="primary")],
             [InlineKeyboardButton(text="👑 Edit reseller price",callback_data=f"ac:planeditreseller:{pid}",style="primary")],
             [InlineKeyboardButton(text="🔑 Add keys to this plan",callback_data=f"stk:plan:{pid}",style="primary")],
+            [InlineKeyboardButton(text="🆔 Set AdminShops PID",callback_data=f"ac:plansetpid:{pid}",style="primary")],
             [InlineKeyboardButton(text="🗑️ Delete plan",callback_data=f"ac:plandelete:{pid}",style="danger")],
             [InlineKeyboardButton(text="🔙 Product",callback_data=f"ac:product:{pl['product_id']}",style="primary")]
         ] + admin_nav_rows())
         detail=(f"🗓️ <b>{html.escape(pl['duration'])}</b>\n"
                 f"Customer: {_format_price(pl['price_inr'])}\n"
                 f"Reseller: {reseller_display}\n"
-                f"Available keys: {pl['stock']}")
+                f"Available keys: {pl['stock']}\n"
+                f"AdminShops PID: {html.escape(str(pl.get('adminshops_pid') or 'Not Set'))}")
         await call.message.answer(detail, reply_markup=kb)
     except Exception:
         log.exception("Admin plan detail callback failed")
         await call.message.answer("⚠️ Could not open this plan. Please try again or check the bot logs.")
+
+@dp.callback_query(F.data.startswith("ac:plansetpid:"))
+async def ac_plan_set_pid(call:CallbackQuery,state:FSMContext):
+    if not is_admin(call.from_user.id):
+        await callback_answer(call, "Admin only", show_alert=True); return
+    pid=int(call.data.rsplit(":",1)[1])
+    await state.set_state(AdminState.admin_input)
+    await state.update_data(admin_action="plan_set_adminshops_pid",plan_id=pid)
+    await call.message.answer("Send the AdminShops catalog Product ID (PID) for this plan. Send 0 to remove the PID. Only this plan will use automatic supplier generation when local stock is empty. Send /cancel to stop.")
+    await callback_answer(call)
 
 @dp.callback_query(F.data.startswith("ac:planeditcustomer:"))
 async def ac_plan_edit_customer(call:CallbackQuery,state:FSMContext):
@@ -1595,6 +1791,23 @@ async def admin_button_input(message:Message,state:FSMContext):
             pid=int(data["plan_id"]);duration,price,reseller=[x.strip() for x in raw.split("|")]
             ok=await edit_plan_admin(pid,duration,float(price),float(reseller))
             await message.answer("✅ Plan updated." if ok else "Plan not found.",reply_markup=admin_keyboard())
+        elif action=="adminshops_manual_key":
+            order_id=str(data.get("adminshops_order_id") or "")
+            completed=await complete_adminshops_order(order_id,raw,message.from_user.id)
+            if not completed:
+                await message.answer("❌ This order is no longer pending. No key was delivered.")
+            else:
+                plan=await get_plan(completed["plan_id"]) if completed.get("plan_id") else None
+                await bot.send_message(completed["user_id"],success_message(plan["product_name"] if plan else "Product",completed["duration"],completed["quantity"],completed["key_text"]))
+                await broadcast_purchase_feedback(completed, completed["key_text"], plan)
+                await notify_referral_reward(completed["user_id"])
+                await admin_log(message.from_user.id,"ADMINSHOPS_MANUAL_DELIVERY",order_id)
+                await message.answer(f"✅ Key delivered to customer for order <code>{html.escape(order_id)}</code>.")
+        elif action=="plan_set_adminshops_pid":
+            pid=int(data["plan_id"])
+            ok=await set_plan_adminshops_pid(pid,raw)
+            await admin_log(message.from_user.id,"PLAN_ADMINSHOPS_PID",f"plan={pid}, pid={raw}") if ok else None
+            await message.answer("✅ AdminShops PID saved for this plan." if ok else "❌ Plan not found.",reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🔙 Open Plan",callback_data=f"ac:plan:{pid}")]]))
         elif action=="plan_edit_customer":
             pid=int(data["plan_id"]); price=float(raw.strip())
             ok=await edit_plan_admin(pid,price_inr=price)
@@ -2103,6 +2316,64 @@ async def admin_products(message:Message):
     if not is_admin(message.from_user.id):return
     products=await list_products(include_empty=True)
     await message.answer("\n".join(f"ID {p['id']} | {p['category']} | {p['name']} | stock {p['stock']}\n"+"; ".join(f"plan {pl['id'] if 'id' in pl else ''} {pl['duration']} ₹{pl['price_inr']} stock {pl['stock']}" for pl in p['plans']) for p in products) or "No products.")
+
+@dp.message(Command("pendingorders"))
+async def adminshops_pending_orders_command(message:Message):
+    if not is_admin(message.from_user.id): return
+    await show_adminshops_pending_orders(message)
+
+async def show_adminshops_pending_orders(message):
+    rows=await list_adminshops_pending_orders(50)
+    if not rows:
+        await message.answer("✅ No AdminShops pending orders.")
+        return
+    await message.answer(f"⏳ <b>Pending supplier orders: {len(rows)}</b>")
+    for row in rows:
+        name=html.escape(str(row.get("full_name") or row.get("username") or "Customer"))
+        note=html.escape(str(row.get("note") or "Awaiting supplier reconciliation"))
+        txt=(f"⏳ <b>{html.escape(row['order_id'])}</b>\n"
+             f"Customer: {name} (<code>{row['user_id']}</code>)\n"
+             f"Product: {html.escape(row['product_name'])} — {html.escape(row['duration'])}\n"
+             f"Quantity: {row['quantity']} | Amount: ₹{row['amount_inr']:.2f}\n"
+             f"Payment: {html.escape(row['payment_method'])}\n"
+             f"PID: <code>{html.escape(str(row.get('adminshops_pid') or 'Not set'))}</code>\n"
+             f"Request: <code>{html.escape(str(row.get('request_key') or ''))}</code>\n"
+             f"Note: {note}")
+        kb=InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="🔑 Enter Generated Key & Deliver",callback_data=f"ash:key:{row['order_id']}",style="success")],
+            [InlineKeyboardButton(text="💰 Not Generated — Refund Wallet",callback_data=f"ash:refund:{row['order_id']}",style="danger")],
+            [InlineKeyboardButton(text="🔄 Refresh Pending List",callback_data="ash:refresh",style="primary")]
+        ])
+        await message.answer(txt,reply_markup=kb)
+
+@dp.callback_query(F.data == "ash:refresh")
+async def adminshops_pending_refresh(call:CallbackQuery):
+    if not is_admin(call.from_user.id): await callback_answer(call,"Admin only",show_alert=True); return
+    await callback_answer(call)
+    await show_adminshops_pending_orders(call.message)
+
+@dp.callback_query(F.data.startswith("ash:key:"))
+async def adminshops_pending_key(call:CallbackQuery,state:FSMContext):
+    if not is_admin(call.from_user.id): await callback_answer(call,"Admin only",show_alert=True); return
+    order_id=call.data.split(":",2)[2]
+    await state.set_state(AdminState.admin_input)
+    await state.update_data(admin_action="adminshops_manual_key",adminshops_order_id=order_id)
+    await call.message.answer(f"Send the generated key for order <code>{html.escape(order_id)}</code>. It will be delivered once and the order will be marked paid. Send /cancel to stop.")
+    await callback_answer(call)
+
+@dp.callback_query(F.data.startswith("ash:refund:"))
+async def adminshops_pending_refund(call:CallbackQuery):
+    if not is_admin(call.from_user.id): await callback_answer(call,"Admin only",show_alert=True); return
+    order_id=call.data.split(":",2)[2]
+    result=await refund_adminshops_pending(order_id,call.from_user.id)
+    if not result:
+        await callback_answer(call,"Order is no longer pending.",show_alert=True); return
+    await callback_answer(call,"Refund processed." if result["credited"] else "Already refunded.",show_alert=True)
+    if result["credited"]:
+        try:
+            await bot.send_message(result["user_id"],f"💰 <b>Order Cancelled & Wallet Refunded</b>\n\nOrder ID: <code>{html.escape(order_id)}</code>\n₹{result['amount']:.2f} has been credited to your wallet.",reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="📞 Contact Admin",url="https://t.me/subro98")]]))
+        except Exception: log.exception("Could not notify customer about AdminShops refund")
+    await admin_log(call.from_user.id,"ADMINSHOPS_REFUND",order_id)
 
 @dp.message(Command("orders"))
 async def admin_orders(message:Message):
