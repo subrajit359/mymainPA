@@ -91,7 +91,7 @@ async def broadcast_purchase_feedback(order, key_text, plan=None):
         markup = None
         if product_id:
             markup = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(
-                text="🛒 BUY THIS PANEL", callback_data=f"product:{int(product_id)}", style="success"
+                text="🛒 BUY THIS PANEL", callback_data=f"feedproduct:{int(product_id)}", style="success"
             )]])
         recipients = await broadcast_user_ids()
         if not recipients:
@@ -277,7 +277,7 @@ def admin_keyboard():
         [InlineKeyboardButton(text="💳 Payments",callback_data="adm:payments", style="success")],
         [InlineKeyboardButton(text="👑 Resellers",callback_data="adm:resellers", style="primary"),InlineKeyboardButton(text="📢 Broadcast",callback_data="adm:broadcast", style="primary")],
         [InlineKeyboardButton(text="🎟️ Coupons",callback_data="adm:coupons", style="primary"),InlineKeyboardButton(text="⚙️ Settings",callback_data="adm:settings", style="primary")],
-        [InlineKeyboardButton(text="⏳ Pending Orders",callback_data="adm:pendingorders", style="warning"),InlineKeyboardButton(text="🧾 Payment Check",callback_data="adm:paymentcheck", style="success")],
+        [InlineKeyboardButton(text="⏳ Pending Orders",callback_data="adm:pendingorders", style="primary"),InlineKeyboardButton(text="🧾 Payment Check",callback_data="adm:paymentcheck", style="success")],
         [InlineKeyboardButton(text="📜 Admin Logs",callback_data="adm:logs", style="primary")],
     ])
 
@@ -541,6 +541,35 @@ async def category(call:CallbackQuery):
     kb.inline_keyboard[-1]=[InlineKeyboardButton(text="🔙 Categories",callback_data=f"game:{game_hash(game)}",style="primary")]
     await call.message.edit_text(f"🎮 <b>{html.escape(game.upper())}</b> · 📂 <b>{html.escape(name.upper())}</b>\n\n✨ Available Products\n\n💎 Premium Keys\n⚡ Instant Delivery\n🔒 Secure Payment\n📞 Support\n\n🛒 Select a product below:",reply_markup=kb)
     await callback_answer(call)
+
+@dp.callback_query(F.data.startswith("feedproduct:"))
+async def feed_product_view(call:CallbackQuery):
+    """Open the selected panel in a NEW chat message, preserving the purchase feed card."""
+    blocked=await setting_access_message(call.from_user.id)
+    if blocked:
+        await callback_answer(call,blocked,show_alert=True)
+        return
+    product_id=int(call.data.split(":",1)[1])
+    p=await get_product(product_id)
+    if not p:
+        await callback_answer(call,"Product not found.",show_alert=True)
+        return
+    if p.get("maintenance"):
+        await call.message.answer(f"🛠️ <b>{html.escape(p['name'])} is under maintenance.</b>\nPlease check back later.",reply_markup=home_keyboard())
+        await callback_answer(call)
+        return
+    user=await get_user(call.from_user.id)
+    reseller=bool(user and user['is_reseller'])
+    lines=[f"🏪 <b>PANEL ARMY</b>",f"🎮 <b>{html.escape(p['name'])}</b>","━━━━━━━━━━━━━━━━━━","⚡ <b>AVAILABLE PLANS:</b>"]
+    for pl in p['plans']:
+        own_price=_role_price(pl,reseller)
+        price_text=f"₹{own_price:.2f}" if own_price is not None else "Not Set"
+        lines.extend([f"\n┌ 🔹 {html.escape(pl['duration'])}","│ 📊 Status: ✅ Online"])
+        lines.append(("└ 👑 Reseller: " if reseller else "└ 🏷️ Price: ")+price_text)
+    lines.extend(["━━━━━━━━━━━━━━━━━━","🎯 Select your plan below:"])
+    await call.message.answer("\n".join(lines),reply_markup=plan_keyboard(p,user))
+    await callback_answer(call)
+
 
 @dp.callback_query(F.data.startswith("product:"))
 async def product_view(call:CallbackQuery):
