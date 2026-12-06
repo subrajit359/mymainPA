@@ -18,7 +18,7 @@ from db import (init_db, close_db, is_user_banned, get_or_create_user, list_cate
                 admin_orders as db_admin_orders, admin_user, admin_users_overview, admin_users_page, set_banned, adjust_wallet, wallet_history, admin_stock_summary,
                 set_reseller, set_reseller_pricing, edit_product, deactivate_product, create_coupon, set_user_phone,
                 set_bot_setting, get_bot_settings, recent_admin_logs, admin_log, record_refund, refund_history, list_keys, user_order_stats, list_resellers, list_coupons, update_coupon, delete_coupon, set_product_maintenance, find_duplicate_stock_keys, remove_stock_key, delete_category_admin, delete_product_admin,
-                attach_referrer, award_referral_after_purchase, referral_stats, claim_referral_reward, add_referral_stock, health_check, admin_all_products, admin_all_plans, edit_plan_admin, deactivate_plan_admin, add_or_update_customer_plan, update_reseller_price_by_duration, bulk_customer_plan_prices, bulk_reseller_plan_prices, set_plan_adminshops_pid, claim_adminshops_generation, mark_adminshops_pending, complete_adminshops_order, refund_adminshops_pending, list_adminshops_pending_orders, broadcast_user_ids, claim_purchase_broadcast, finish_purchase_broadcast, rename_category_admin, category_products_admin, create_category_admin, add_plans_bulk, payment_reconciliation, search_catalog, list_games, create_game, rename_game, archive_game)
+                attach_referrer, award_referral_after_purchase, referral_stats, claim_referral_reward, add_referral_stock, health_check, admin_all_products, admin_all_plans, edit_plan_admin, deactivate_plan_admin, add_or_update_customer_plan, update_reseller_price_by_duration, bulk_customer_plan_prices, bulk_reseller_plan_prices, set_plan_adminshops_pid, bulk_set_adminshops_pids, claim_adminshops_generation, mark_adminshops_pending, complete_adminshops_order, refund_adminshops_pending, list_adminshops_pending_orders, broadcast_user_ids, claim_purchase_broadcast, finish_purchase_broadcast, rename_category_admin, category_products_admin, create_category_admin, add_plans_bulk, payment_reconciliation, search_catalog, list_games, create_game, rename_game, archive_game)
 from famgateway import create_qr as fam_create_qr, verify_payment as fam_verify_payment, close_famgateway_session
 
 logging.basicConfig(level=logging.INFO)
@@ -42,6 +42,8 @@ class AdminState(StatesGroup):
     stock_product_description=State()
     bulk_plan_input=State()
     bulk_plan_confirm=State()
+    bulk_pid_input=State()
+    bulk_pid_confirm=State()
     stock_keys=State()
     stock_keys_preview=State()
     reward_keys=State()
@@ -1064,6 +1066,30 @@ async def admin_menu(call:CallbackQuery,state:FSMContext):
         await call.message.answer("🧾 <b>Payment Check</b>\nSend the order ID to verify its FamGateway payment status.\n\nSend /cancel to stop.")
         await callback_answer(call)
         return
+    elif section=="pidproducts":
+        products=await admin_all_products()
+        pid_products=[]
+        for product in products:
+            plans=await admin_all_plans(product["id"])
+            pid_plans=[pl for pl in plans if pl.get("adminshops_pid")]
+            if pid_plans:
+                pid_products.append((product,pid_plans))
+        rows=[]
+        for product,pid_plans in pid_products[:50]:
+            rows.append([InlineKeyboardButton(text=f"📦 {product['name']} · {len(pid_plans)} PID plan(s)",callback_data=f"adm:pidproduct:{product['id']}",style="primary")])
+        rows.append([InlineKeyboardButton(text="🔙 Admin Menu",callback_data="stk:admin",style="primary")])
+        msg="🆔 <b>PID PRODUCTS</b>\n\nSelect a product to view its PID-configured plans." if pid_products else "🆔 <b>PID PRODUCTS</b>\n\nNo product currently has an AdminShops PID configured."
+        await call.message.edit_text(msg,reply_markup=InlineKeyboardMarkup(inline_keyboard=rows));await callback_answer(call);return
+    elif section.startswith("pidproduct:"):
+        try: product_id=int(section.split(":",1)[1])
+        except ValueError: await callback_answer(call,"Invalid product",show_alert=True);return
+        product=await get_product(product_id)
+        if not product: await callback_answer(call,"Product not found",show_alert=True);return
+        plans=await admin_all_plans(product_id)
+        pid_plans=[pl for pl in plans if pl.get("adminshops_pid")]
+        rows=[[InlineKeyboardButton(text=f"{pl['duration']} · PID {pl['adminshops_pid']}",callback_data=f"ac:plan:{pl['id']}",style="primary")] for pl in pid_plans]
+        rows += [[InlineKeyboardButton(text="🔙 PID Products",callback_data="adm:pidproducts",style="primary")]]
+        await call.message.edit_text(f"🆔 <b>{html.escape(product['name'])}</b>\n\nPID-configured plans: <b>{len(pid_plans)}</b>\nSelect a plan to view/edit its prices and PID.",reply_markup=InlineKeyboardMarkup(inline_keyboard=rows));await callback_answer(call);return
     elif section=="dashboard":
         d=await dashboard_stats()
         msg=("📊 <b>Dashboard</b>\n\n" f"👥 Customers & users: {d['users']}\n👑 Resellers: {d['resellers']}\n📦 Orders: {d['orders']}\n✅ Paid orders: {d['paid']}\n⏳ Pending / review: {d['pending']}\n💰 Lifetime revenue: ₹{d['revenue']:.2f}\n📅 Today: ₹{d['today_revenue']:.2f} ({d['today_orders']} sales)\n🔑 Available keys: {d['stock']}\n📤 Sold keys: {d['sold_stock']}")
@@ -1492,8 +1518,76 @@ async def ac_product_detail(call:CallbackQuery):
     if not p:await callback_answer(call, "Product not found or inactive",show_alert=True);return
     plans=await admin_all_plans(pid)
     rows=[[InlineKeyboardButton(text=f"🗓️ {pl['duration']} · {_format_price(pl['price_inr'])}",callback_data=f"ac:plan:{pl['id']}", style="primary")] for pl in plans]
-    rows += [[InlineKeyboardButton(text=("🟢 Disable maintenance" if p.get("maintenance") else "🛠️ Put under maintenance"),callback_data=f"ac:maintenance:{pid}:{0 if p.get('maintenance') else 1}", style="primary")],[InlineKeyboardButton(text="✏️ Edit name",callback_data=f"ac:editname:{pid}", style="primary"),InlineKeyboardButton(text="📁 Change category",callback_data=f"ac:editcat:{pid}", style="primary")],[InlineKeyboardButton(text="➕ Add plan",callback_data=f"ac:addplan:{pid}", style="primary")],[InlineKeyboardButton(text="🗑️ Delete product",callback_data=f"ac:deleteproduct:{pid}", style="danger")],[InlineKeyboardButton(text="🔙 Category products",callback_data=f"ac:categorybackpid:{pid}", style="primary")]] + admin_nav_rows()
+    rows += [[InlineKeyboardButton(text=("🟢 Disable maintenance" if p.get("maintenance") else "🛠️ Put under maintenance"),callback_data=f"ac:maintenance:{pid}:{0 if p.get('maintenance') else 1}", style="primary")],[InlineKeyboardButton(text="✏️ Edit name",callback_data=f"ac:editname:{pid}", style="primary"),InlineKeyboardButton(text="📁 Change category",callback_data=f"ac:editcat:{pid}", style="primary")],[InlineKeyboardButton(text="➕ Add plan",callback_data=f"ac:addplan:{pid}", style="primary")],[InlineKeyboardButton(text="🆔 Add PID",callback_data=f"ac:bulkpid:{pid}", style="success")],[InlineKeyboardButton(text="🗑️ Delete product",callback_data=f"ac:deleteproduct:{pid}", style="danger")],[InlineKeyboardButton(text="🔙 Category products",callback_data=f"ac:categorybackpid:{pid}", style="primary")]] + admin_nav_rows()
     await call.message.edit_text(f"📦 <b>{html.escape(p['name'])}</b>\nCategory: {html.escape(p['category'])}\nStatus: {'🛠️ UNDER MAINTENANCE' if p.get('maintenance') else '🟢 Active'}\nChoose a plan or action:",reply_markup=InlineKeyboardMarkup(inline_keyboard=rows));await callback_answer(call, )
+
+@dp.callback_query(F.data.startswith("ac:bulkpid:"))
+async def ac_bulk_pid_start(call:CallbackQuery,state:FSMContext):
+    if not is_admin(call.from_user.id): await callback_answer(call,"Admin only",show_alert=True); return
+    product_id=int(call.data.rsplit(":",1)[1])
+    product=await get_product(product_id)
+    if not product: await callback_answer(call,"Product not found",show_alert=True); return
+    await state.set_state(AdminState.bulk_pid_input)
+    await state.update_data(bulk_pid_product_id=product_id)
+    await call.message.answer(
+        f"🆔 <b>Bulk PID Update — {html.escape(product['name'])}</b>\n\n"
+        "Send one plan per line in this format:\n"
+        "<code>Duration | PID</code>\n\n"
+        "Example:\n<code>1 Hour | 7\n2 Hours | 82\n1 Day | 67</code>\n\n"
+        "Only existing plan durations will be updated. Use PID 0 to clear a plan PID. "
+        "Prices, durations, stock and other plan details will not change. Send /cancel to stop."
+    )
+    await callback_answer(call)
+
+@dp.message(AdminState.bulk_pid_input,F.text)
+async def ac_bulk_pid_receive(message:Message,state:FSMContext):
+    if not is_admin(message.from_user.id): return
+    raw=message.text.strip()
+    if raw.lower()=="/cancel":
+        await state.clear();await message.answer("Bulk PID update cancelled. Nothing was changed.",reply_markup=admin_keyboard());return
+    data=await state.get_data();product_id=data.get("bulk_pid_product_id")
+    parsed=[];errors=[];seen=set()
+    for line_no,line in enumerate(raw.splitlines(),1):
+        line=line.strip()
+        if not line: continue
+        try:
+            if "|" not in line: raise ValueError
+            duration,pid_value=line.split("|",1)
+            duration=duration.strip();pid_value=pid_value.strip()
+            if not duration or len(duration)>80 or not pid_value: raise ValueError
+            if pid_value!="0" and (not pid_value.isdigit() or int(pid_value)<=0 or len(pid_value)>80): raise ValueError
+            key=duration.casefold()
+            if key in seen: raise ValueError
+            seen.add(key);parsed.append((duration,pid_value))
+        except (ValueError,TypeError): errors.append(line_no)
+    if not parsed or errors:
+        detail=("Invalid or duplicate line(s): "+", ".join(map(str,errors))+".\n") if errors else "No PID rows found.\n"
+        await message.answer(detail+"Use <code>1 Day | 7</code> format. No changes were saved.");return
+    await state.update_data(bulk_pid_entries=parsed);await state.set_state(AdminState.bulk_pid_confirm)
+    preview="\n".join(f"• {html.escape(duration)} — PID {html.escape(pid_value)}" for duration,pid_value in parsed)
+    await message.answer(f"🧾 <b>Review Bulk PID Update ({len(parsed)} plans)</b>\n\n{preview}\n\nNo changes saved yet. Confirm to update only these plans' PIDs.",reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="✅ Confirm & Save PIDs",callback_data="ac:bulkpidconfirm:yes",style="success")],[InlineKeyboardButton(text="❌ Cancel",callback_data="ac:bulkpidconfirm:no",style="danger")]]))
+
+@dp.callback_query(F.data.startswith("ac:bulkpidconfirm:"))
+async def ac_bulk_pid_confirm(call:CallbackQuery,state:FSMContext):
+    if not is_admin(call.from_user.id): await callback_answer(call,"Admin only",show_alert=True); return
+    action=call.data.rsplit(":",1)[1];data=await state.get_data()
+    product_id=data.get("bulk_pid_product_id");entries=data.get("bulk_pid_entries") or []
+    if action!="yes":
+        await state.clear();await call.message.edit_text("Bulk PID update cancelled. No changes were saved.");await callback_answer(call);return
+    if not product_id or not entries:
+        await state.clear();await call.message.edit_text("Bulk PID preview expired. Please open Add PID again.");await callback_answer(call);return
+    try:
+        results=await bulk_set_adminshops_pids(product_id,entries)
+        for item in results: await admin_log(call.from_user.id,"BULK_ADMINSHOPS_PID",f"product={product_id} plan={item['id']} duration={item['duration']} pid={item['adminshops_pid'] or 'CLEARED'}")
+        await state.clear()
+        summary="\n".join(f"• {html.escape(item['duration'])}: PID {html.escape(str(item['adminshops_pid'] or 'Cleared'))}" for item in results)
+        await call.message.edit_text(f"✅ <b>Bulk PID update successful!</b>\n\n{summary}\n\nOnly AdminShops PIDs were changed.",reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🔙 Back to Product",callback_data=f"ac:product:{product_id}",style="primary")]]))
+    except Exception as exc:
+        log.exception("Bulk AdminShops PID update failed")
+        await state.clear()
+        await call.message.edit_text(f"❌ No PID changes were saved. {html.escape(str(exc)[:300])}",reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🔙 Back to Product",callback_data=f"ac:product:{product_id}",style="primary")]]))
+    await callback_answer(call)
+
 
 @dp.callback_query(F.data.startswith("ac:categorybackpid:"))
 async def ac_category_back_from_product(call:CallbackQuery,state:FSMContext):
@@ -1512,7 +1606,7 @@ async def ac_product_maintenance(call:CallbackQuery):
     if p:
         plans=await admin_all_plans(pid)
         rows=[[InlineKeyboardButton(text=f"🗓️ {pl['duration']} · {_format_price(pl['price_inr'])}",callback_data=f"ac:plan:{pl['id']}", style="primary")] for pl in plans]
-        rows += [[InlineKeyboardButton(text=("🟢 Disable maintenance" if p.get("maintenance") else "🛠️ Put under maintenance"),callback_data=f"ac:maintenance:{pid}:{0 if p.get('maintenance') else 1}", style="primary")],[InlineKeyboardButton(text="✏️ Edit name",callback_data=f"ac:editname:{pid}", style="primary"),InlineKeyboardButton(text="📁 Change category",callback_data=f"ac:editcat:{pid}", style="primary")],[InlineKeyboardButton(text="➕ Add plan",callback_data=f"ac:addplan:{pid}", style="primary")],[InlineKeyboardButton(text="🗑️ Delete product",callback_data=f"ac:deleteproduct:{pid}", style="danger")],[InlineKeyboardButton(text="🔙 Category products",callback_data=f"ac:categorybackpid:{pid}", style="primary")]] + admin_nav_rows()
+        rows += [[InlineKeyboardButton(text=("🟢 Disable maintenance" if p.get("maintenance") else "🛠️ Put under maintenance"),callback_data=f"ac:maintenance:{pid}:{0 if p.get('maintenance') else 1}", style="primary")],[InlineKeyboardButton(text="✏️ Edit name",callback_data=f"ac:editname:{pid}", style="primary"),InlineKeyboardButton(text="📁 Change category",callback_data=f"ac:editcat:{pid}", style="primary")],[InlineKeyboardButton(text="➕ Add plan",callback_data=f"ac:addplan:{pid}", style="primary")],[InlineKeyboardButton(text="🆔 Add PID",callback_data=f"ac:bulkpid:{pid}", style="success")],[InlineKeyboardButton(text="🗑️ Delete product",callback_data=f"ac:deleteproduct:{pid}", style="danger")],[InlineKeyboardButton(text="🔙 Category products",callback_data=f"ac:categorybackpid:{pid}", style="primary")]] + admin_nav_rows()
         await call.message.edit_text(f"📦 <b>{html.escape(p['name'])}</b>\nStatus: {'🛠️ UNDER MAINTENANCE' if p.get('maintenance') else '🟢 Active'}\nCategory: {html.escape(p['category'])}",reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
     await callback_answer(call,"Updated")
 

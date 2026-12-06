@@ -655,6 +655,47 @@ async def credit_wallet_for_no_stock(order_id):
             order.status="REFUNDED"
             return {"credited":True,"user_id":order.user_id,"amount":amount}
 
+async def bulk_set_adminshops_pids(product_id, entries):
+    """Atomically update AdminShops PIDs by existing plan duration; never alter prices/plans."""
+    normalized=[]
+    seen=set()
+    for duration, pid in entries:
+        duration=str(duration).strip()
+        pid_text=str(pid).strip()
+        if not duration or len(duration)>80:
+            raise ValueError("Invalid duration")
+        if pid_text not in ("0", "") and (not pid_text.isdigit() or int(pid_text)<=0 or len(pid_text)>80):
+            raise ValueError(f"Invalid PID for {duration}; use a positive numeric PID or 0 to clear")
+        key=duration.casefold()
+        if key in seen:
+            raise ValueError(f"Duplicate duration: {duration}")
+        seen.add(key)
+        normalized.append((duration, None if pid_text in ("0", "") else pid_text))
+    if not normalized:
+        raise ValueError("No PID rows supplied")
+    async with Session() as s:
+        async with s.begin():
+            product=await s.get(Product, int(product_id))
+            if not product or not product.active:
+                raise ValueError("Product not found or inactive")
+            plans=(await s.scalars(select(ProductPlan).where(
+                ProductPlan.product_id==int(product_id), ProductPlan.active==True
+            ).with_for_update())).all()
+            by_duration={p.duration.strip().casefold():p for p in plans}
+            missing=[]
+            updated=[]
+            for duration,pid_value in normalized:
+                plan=by_duration.get(duration.casefold())
+                if not plan:
+                    missing.append(duration)
+                    continue
+                plan.adminshops_pid=pid_value
+                updated.append({"id":plan.id,"duration":plan.duration,"adminshops_pid":pid_value})
+            if missing:
+                raise ValueError("Duration not found: " + ", ".join(missing))
+            return updated
+
+
 async def set_plan_adminshops_pid(plan_id, pid):
     pid = (str(pid).strip() if pid is not None else "")
     if pid and (not pid.isdigit() or int(pid) <= 0 or len(pid) > 80):
@@ -1328,7 +1369,7 @@ async def admin_all_products():
 async def admin_all_plans(product_id):
     async with Session() as s:
         rows=(await s.scalars(select(ProductPlan).where(ProductPlan.product_id==product_id,ProductPlan.active==True).order_by(ProductPlan.id))).all()
-        return [{"id":p.id,"duration":p.duration,"price_inr":float(p.price_inr),"reseller_price_inr":float(p.reseller_price_inr),"active":p.active} for p in rows]
+        return [{"id":p.id,"duration":p.duration,"price_inr":float(p.price_inr),"reseller_price_inr":float(p.reseller_price_inr),"adminshops_pid":p.adminshops_pid,"active":p.active} for p in rows]
 
 async def edit_plan_admin(plan_id, duration=None, price_inr=None, reseller_price_inr=None):
     if duration is not None:
