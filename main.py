@@ -280,6 +280,7 @@ def admin_keyboard():
         [InlineKeyboardButton(text="👑 Resellers",callback_data="adm:resellers", style="primary"),InlineKeyboardButton(text="📢 Broadcast",callback_data="adm:broadcast", style="primary")],
         [InlineKeyboardButton(text="🎟️ Coupons",callback_data="adm:coupons", style="primary"),InlineKeyboardButton(text="⚙️ Settings",callback_data="adm:settings", style="primary")],
         [InlineKeyboardButton(text="⏳ Pending Orders",callback_data="adm:pendingorders", style="primary"),InlineKeyboardButton(text="🧾 Payment Check",callback_data="adm:paymentcheck", style="success")],
+        [InlineKeyboardButton(text="🆔 PID Products",callback_data="adm:pidproducts", style="primary")],
         [InlineKeyboardButton(text="📜 Admin Logs",callback_data="adm:logs", style="primary")],
     ])
 
