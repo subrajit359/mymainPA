@@ -93,6 +93,13 @@ async def send_admin_notification(message_text, event_key=None):
                 break
             except Exception as exc:
                 error_name = type(exc).__name__
+                error_text = str(exc).lower()
+                if "chat not found" in error_text or "bot can't initiate conversation" in error_text:
+                    log.info(
+                        "Admin notification chat is not started for admin %s. Open the separate notification bot and press /start; future alerts will then be delivered.",
+                        admin_id,
+                    )
+                    break
                 retry_after = getattr(exc, "retry_after", None)
                 if hasattr(retry_after, "total_seconds"):
                     retry_after = retry_after.total_seconds()

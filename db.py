@@ -17,6 +17,10 @@ query = dict(url.query)
 query.pop("sslmode", None)
 query.pop("channel_binding", None)
 query.pop("ssl", None)
+# Disable SQLAlchemy's asyncpg prepared-statement cache. This avoids stale
+# cached plans when Railway/Neon applies schema changes while pooled
+# connections are still alive.
+query["prepared_statement_cache_size"] = "0"
 url = url.set(query=query)
 # Keep the async PostgreSQL pool warm for Railway/AWS Singapore deployments.
 # Values are environment-tunable so small RDS instances can keep a low connection cap.
@@ -39,7 +43,14 @@ engine = create_async_engine(
     pool_timeout=_pool_timeout,
     pool_recycle=_pool_recycle,
     pool_use_lifo=True,
-    connect_args={"ssl": ("require" if os.getenv("DB_SSL", "require").lower() not in ("0", "false", "disable", "off") else False), "server_settings": {"application_name": "panel-army-bot"}},
+    connect_args={
+        "ssl": ("require" if os.getenv("DB_SSL", "require").lower() not in ("0", "false", "disable", "off") else False),
+        "server_settings": {"application_name": "panel-army-bot"},
+        # Also disable asyncpg's own statement cache. Together with the
+        # SQLAlchemy setting above, this prevents InvalidCachedStatementError
+        # after additive DB migrations or external schema changes.
+        "statement_cache_size": 0,
+    },
 )
 Session = async_sessionmaker(engine, expire_on_commit=False)
 
