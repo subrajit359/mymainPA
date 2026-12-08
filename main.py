@@ -18,7 +18,7 @@ from db import (init_db, close_db, is_user_banned, get_or_create_user, list_cate
                 admin_orders as db_admin_orders, admin_user, admin_users_overview, admin_users_page, set_banned, adjust_wallet, wallet_history, admin_stock_summary,
                 set_reseller, set_reseller_pricing, edit_product, deactivate_product, create_coupon, set_user_phone,
                 set_bot_setting, get_bot_settings, recent_admin_logs, admin_log, record_refund, refund_history, list_keys, user_order_stats, list_resellers, list_coupons, update_coupon, delete_coupon, set_product_maintenance, find_duplicate_stock_keys, remove_stock_key, delete_category_admin, delete_product_admin,
-                attach_referrer, award_referral_after_purchase, referral_stats, claim_referral_reward, add_referral_stock, health_check, admin_all_products, admin_all_plans, edit_plan_admin, deactivate_plan_admin, add_or_update_customer_plan, update_reseller_price_by_duration, bulk_customer_plan_prices, bulk_reseller_plan_prices, set_plan_adminshops_pid, bulk_set_adminshops_pids, claim_adminshops_generation, mark_adminshops_pending, complete_adminshops_order, refund_adminshops_pending, list_adminshops_pending_orders, broadcast_user_ids, claim_purchase_broadcast, finish_purchase_broadcast, rename_category_admin, category_products_admin, create_category_admin, add_plans_bulk, payment_reconciliation, search_catalog, list_games, create_game, rename_game, archive_game)
+                attach_referrer, award_referral_after_purchase, referral_stats, claim_referral_reward, add_referral_stock, health_check, admin_all_products, admin_all_plans, edit_plan_admin, deactivate_plan_admin, add_or_update_customer_plan, update_reseller_price_by_duration, bulk_customer_plan_prices, bulk_reseller_plan_prices, set_plan_adminshops_pid, bulk_set_adminshops_pids, claim_adminshops_generation, mark_adminshops_pending, complete_adminshops_order, refund_adminshops_pending, refund_adminshops_out_of_stock, reopen_adminshops_delivery_failed, list_adminshops_pending_orders, broadcast_user_ids, claim_purchase_broadcast, finish_purchase_broadcast, rename_category_admin, category_products_admin, create_category_admin, add_plans_bulk, payment_reconciliation, search_catalog, list_games, create_game, rename_game, archive_game)
 from famgateway import create_qr as fam_create_qr, verify_payment as fam_verify_payment, close_famgateway_session
 
 logging.basicConfig(level=logging.INFO)
@@ -93,7 +93,7 @@ async def broadcast_purchase_feedback(order, key_text, plan=None):
         markup = None
         if product_id:
             markup = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(
-                text="🛒 BUY THIS PANEL", callback_data=f"feedproduct:{int(product_id)}", style="success"
+                text="🛒 BUY THIS PANEL", callback_data=f"feedproduct:{int(product_id)}"
             )]])
         recipients = await broadcast_user_ids()
         if not recipients:
@@ -676,6 +676,61 @@ def pending_order_message(order):
     kb=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="📞 Contact Admin",url="https://t.me/subro98")]])
     return text,kb
 
+def _adminshops_response_text(value):
+    """Collect supplier message strings so explicit stock errors can be classified safely."""
+    parts=[]
+    def walk(item):
+        if isinstance(item, dict):
+            for child in item.values():
+                walk(child)
+        elif isinstance(item, (list, tuple)):
+            for child in item:
+                walk(child)
+        elif isinstance(item, (str, int, float)):
+            parts.append(str(item))
+    walk(value)
+    return " ".join(parts).lower()
+
+
+def _adminshops_is_definite_out_of_stock(data, raw_text=""):
+    text=f"{_adminshops_response_text(data)} {str(raw_text or '').lower()}"
+    # Refund only on explicit, unambiguous supplier stock-exhaustion wording.
+    markers=(
+        "out of stock", "out_of_stock", "out-of-stock",
+        "ask admin to add more stock", "add more stock",
+        "insufficient stock", "not enough stock", "no stock available",
+        "stock unavailable", "stock is unavailable", "stock not available",
+        "no available stock", "insufficient_inventory", "inventory unavailable",
+    )
+    return any(marker in text for marker in markers)
+
+
+async def refund_adminshops_out_of_stock_order(order, request_key, supplier_note):
+    """Auto-credit only after an explicit supplier out-of-stock response."""
+    result=await refund_adminshops_out_of_stock(order["order_id"], supplier_note)
+    if result and result.get("credited"):
+        text,kb=no_stock_refund_message(result["amount"])
+        try:
+            await bot.send_message(result["user_id"], text, reply_markup=kb)
+        except Exception:
+            # Wallet credit is already committed; a Telegram delivery failure must not
+            # turn a refunded order back into a pending supplier order.
+            log.exception("Out-of-stock refund notification could not be delivered for order %s", order["order_id"])
+        log.info("AdminShops explicit out-of-stock refund completed for order %s", order["order_id"])
+    elif result and result.get("already_refunded"):
+        log.info("AdminShops order %s was already refunded", order["order_id"])
+    else:
+        log.warning("Could not automatically refund AdminShops out-of-stock order %s; leaving for review", order["order_id"])
+        latest=await get_order(order["order_id"])
+        if latest and latest.get("status") in ("ADMINSHOPS_PROCESSING", "ADMINSHOPS_PENDING"):
+            await mark_adminshops_pending(order["order_id"], request_key, f"Supplier reported out of stock, but automatic wallet refund needs review: {supplier_note}")
+            latest=await get_order(order["order_id"])
+            text,kb=pending_order_message(latest)
+            await bot.send_message(order["user_id"], text, reply_markup=kb)
+            await notify_adminshops_pending(latest, supplier_note)
+    return True
+
+
 async def adminshops_generate_for_order(order):
     """Local stock is always checked first by the existing fulfillment path."""
     plan=await get_plan(order.get("plan_id")) if order.get("plan_id") else None
@@ -701,14 +756,17 @@ async def adminshops_generate_for_order(order):
         timeout=aiohttp.ClientTimeout(total=25)
         async with aiohttp.ClientSession(timeout=timeout) as session:
             async with session.post("https://adminshops.com/api/v1/generate",headers={"Authorization":f"Bearer {token}","Accept":"application/json"},json=payload) as response:
+                raw_response_text=await response.text()
                 try: data=await response.json(content_type=None)
                 except Exception: data={}
                 if not isinstance(data,dict): data={}
                 if response.status>=400:
                     err=data.get("error")
                     note=err.get("message") if isinstance(err,dict) else err
-                    note=str(note or f"AdminShops HTTP {response.status}")
-                    # Any 5xx response is treated as ambiguous; keep funds and order pending.
+                    note=str(note or data.get("message") or raw_response_text or f"AdminShops HTTP {response.status}")
+                    if _adminshops_is_definite_out_of_stock(data, raw_response_text):
+                        return await refund_adminshops_out_of_stock_order(order, request_key, note)
+                    # Every non-stock error (including 5xx) is ambiguous: keep funds pending.
                     await mark_adminshops_pending(order["order_id"],request_key,note)
                     latest=await get_order(order["order_id"]); text,kb=pending_order_message(latest)
                     await bot.send_message(order["user_id"],text,reply_markup=kb); await notify_adminshops_pending(latest,note)
@@ -738,7 +796,15 @@ async def adminshops_generate_for_order(order):
         completed=await complete_adminshops_order(order["order_id"],"\n".join(keys[:qty]),None)
         if completed:
             latest_plan=await get_plan(completed["plan_id"]) if completed.get("plan_id") else plan
-            await bot.send_message(completed["user_id"],success_message(latest_plan["product_name"] if latest_plan else "Product",completed["duration"],completed["quantity"],completed["key_text"]))
+            try:
+                await bot.send_message(completed["user_id"],success_message(latest_plan["product_name"] if latest_plan else "Product",completed["duration"],completed["quantity"],completed["key_text"]))
+            except Exception as exc:
+                note=f"Supplier generated key, but Telegram delivery failed ({type(exc).__name__}). Saved key retained; admin must retry delivery or resolve."
+                await reopen_adminshops_delivery_failed(order["order_id"], note)
+                latest=await get_order(order["order_id"])
+                await notify_adminshops_pending(latest, note)
+                log.exception("AdminShops key generated but customer delivery failed for order %s", order["order_id"])
+                return True
             await broadcast_purchase_feedback(completed, completed["key_text"], latest_plan)
             await notify_referral_reward(completed["user_id"])
         return True
@@ -773,7 +839,9 @@ async def adminshops_generate_for_order(order):
 
     err=data.get("error")
     note=err.get("message") if isinstance(err,dict) else err
-    note=str(note or "AdminShops did not return keys or a launch object. Check supplier dashboard before resolving; do not retry automatically.")
+    note=str(note or data.get("message") or raw_response_text or "AdminShops did not return keys or a launch object. Check supplier dashboard before resolving; do not retry automatically.")
+    if _adminshops_is_definite_out_of_stock(data, raw_response_text):
+        return await refund_adminshops_out_of_stock_order(order, request_key, note)
     await mark_adminshops_pending(order["order_id"],request_key,note)
     latest=await get_order(order["order_id"]); text,kb=pending_order_message(latest)
     await bot.send_message(order["user_id"],text,reply_markup=kb); await notify_adminshops_pending(latest,note)
@@ -1974,7 +2042,12 @@ async def admin_button_input(message:Message,state:FSMContext):
                 await message.answer("❌ This order is no longer pending. No key was delivered.")
             else:
                 plan=await get_plan(completed["plan_id"]) if completed.get("plan_id") else None
-                await bot.send_message(completed["user_id"],success_message(plan["product_name"] if plan else "Product",completed["duration"],completed["quantity"],completed["key_text"]))
+                try:
+                    await bot.send_message(completed["user_id"],success_message(plan["product_name"] if plan else "Product",completed["duration"],completed["quantity"],completed["key_text"]))
+                except Exception as exc:
+                    await reopen_adminshops_delivery_failed(order_id,f"Admin entered key, but Telegram delivery failed ({type(exc).__name__}); saved key retained.")
+                    await message.answer("⚠️ Telegram delivery failed. Order moved back to Pending; use Retry Delivery of Saved Key after resolving the issue.")
+                    return
                 await broadcast_purchase_feedback(completed, completed["key_text"], plan)
                 await notify_referral_reward(completed["user_id"])
                 await admin_log(message.from_user.id,"ADMINSHOPS_MANUAL_DELIVERY",order_id)
@@ -2515,11 +2588,17 @@ async def show_adminshops_pending_orders(message):
              f"PID: <code>{html.escape(str(row.get('adminshops_pid') or 'Not set'))}</code>\n"
              f"Request: <code>{html.escape(str(row.get('request_key') or ''))}</code>\n"
              f"Note: {note}")
-        kb=InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="🔑 Enter Generated Key & Deliver",callback_data=f"ash:key:{row['order_id']}",style="success")],
-            [InlineKeyboardButton(text="💰 Not Generated — Refund Wallet",callback_data=f"ash:refund:{row['order_id']}",style="danger")],
-            [InlineKeyboardButton(text="🔄 Refresh Pending List",callback_data="ash:refresh",style="primary")]
-        ])
+        rows_kb=[]
+        if row.get("has_saved_key"):
+            rows_kb.append([InlineKeyboardButton(text="📨 Retry Delivery of Saved Key",callback_data=f"ash:retry:{row['order_id']}")])
+            rows_kb.append([InlineKeyboardButton(text="🔄 Refresh Pending List",callback_data="ash:refresh")])
+        else:
+            rows_kb.extend([
+                [InlineKeyboardButton(text="🔑 Enter Generated Key & Deliver",callback_data=f"ash:key:{row['order_id']}")],
+                [InlineKeyboardButton(text="💰 Not Generated — Refund Wallet",callback_data=f"ash:refund:{row['order_id']}")],
+                [InlineKeyboardButton(text="🔄 Refresh Pending List",callback_data="ash:refresh")]
+            ])
+        kb=InlineKeyboardMarkup(inline_keyboard=rows_kb)
         await message.answer(txt,reply_markup=kb)
 
 @dp.callback_query(F.data == "ash:refresh")
@@ -2527,6 +2606,32 @@ async def adminshops_pending_refresh(call:CallbackQuery):
     if not is_admin(call.from_user.id): await callback_answer(call,"Admin only",show_alert=True); return
     await callback_answer(call)
     await show_adminshops_pending_orders(call.message)
+
+@dp.callback_query(F.data.startswith("ash:retry:"))
+async def adminshops_retry_saved_key(call:CallbackQuery):
+    if not is_admin(call.from_user.id):
+        await callback_answer(call,"Admin only",show_alert=True); return
+    order_id=call.data.split(":",2)[2]
+    order=await get_order(order_id)
+    if not order or order.get("status")!="ADMINSHOPS_PENDING" or not order.get("key_text"):
+        await callback_answer(call,"No saved generated key is available.",show_alert=True); return
+    plan=await get_plan(order["plan_id"]) if order.get("plan_id") else None
+    try:
+        await bot.send_message(order["user_id"],success_message(plan["product_name"] if plan else "Product",order["duration"],order["quantity"],order["key_text"]))
+    except Exception as exc:
+        await reopen_adminshops_delivery_failed(order_id,f"Saved key delivery retry failed ({type(exc).__name__}).")
+        await callback_answer(call,"Telegram delivery failed; order remains pending.",show_alert=True)
+        return
+    completed=await complete_adminshops_order(order_id,order["key_text"],None)
+    if completed:
+        await broadcast_purchase_feedback(completed,completed["key_text"],plan)
+        await notify_referral_reward(completed["user_id"])
+        await admin_log(call.from_user.id,"ADMINSHOPS_SAVED_KEY_REDELIVERY",order_id)
+        await callback_answer(call,"Key delivered and purchase feed sent.",show_alert=True)
+        await call.message.answer(f"✅ Saved key delivered for order <code>{html.escape(order_id)}</code>.")
+    else:
+        await callback_answer(call,"Delivery sent, but order status needs admin review.",show_alert=True)
+
 
 @dp.callback_query(F.data.startswith("ash:key:"))
 async def adminshops_pending_key(call:CallbackQuery,state:FSMContext):

@@ -529,7 +529,7 @@ async def create_order(user_id, plan_id, amount, quantity=1, payment_method="FAM
 async def get_order(order_id):
     async with Session() as s:
         o=await s.get(Order,order_id)
-        return {"order_id":o.order_id,"user_id":o.user_id,"product_id":o.product_id,"plan_id":o.plan_id,"duration":o.duration,"quantity":o.quantity,"amount_inr":float(o.amount_inr),"status":o.status,"payment_method":o.payment_method,"cashfree_payment_link":o.cashfree_payment_link,"famgateway_order_id":o.famgateway_order_id,"created_at":o.created_at,"expires_at":o.expires_at,"adminshops_request_key":o.adminshops_request_key,"adminshops_note":o.adminshops_note} if o else None
+        return {"order_id":o.order_id,"user_id":o.user_id,"product_id":o.product_id,"plan_id":o.plan_id,"duration":o.duration,"quantity":o.quantity,"amount_inr":float(o.amount_inr),"status":o.status,"payment_method":o.payment_method,"famgateway_order_id":o.famgateway_order_id,"created_at":o.created_at,"expires_at":o.expires_at,"adminshops_request_key":o.adminshops_request_key,"adminshops_note":o.adminshops_note} if o else None
 
 async def set_famgateway_order_id(order_id, famgateway_order_id):
     async with Session() as s:
@@ -552,11 +552,6 @@ async def expire_order(order_id):
         async with s.begin():
             o=await s.scalar(select(Order).where(Order.order_id==order_id).with_for_update())
             if o and o.status=="PENDING":o.status="EXPIRED"
-
-async def set_payment_link(order_id, url):
-    async with Session() as s:
-        o=await s.get(Order,order_id)
-        if o:o.cashfree_payment_link=url;await s.commit()
 
 async def pay_wallet(user_id, plan_id, quantity=1, idempotency_token=None):
     if quantity < 1 or quantity > 100:
@@ -743,13 +738,53 @@ async def complete_adminshops_order(order_id, key_text, admin_id=None):
             o.status = "PAID"
             o.adminshops_note = f"Manually completed by admin {admin_id}" if admin_id else "Completed"
             o.paid_at = datetime.now(timezone.utc)
-            return {"user_id": o.user_id, "key_text": key_text, "plan_id": o.plan_id, "duration": o.duration, "quantity": o.quantity}
+            return {"order_id": o.order_id, "user_id": o.user_id, "key_text": key_text, "plan_id": o.plan_id, "product_id": o.product_id, "amount_inr": float(o.amount_inr), "duration": o.duration, "quantity": o.quantity}
+
+async def refund_adminshops_out_of_stock(order_id, supplier_note="Supplier explicitly reported out of stock"):
+    """Idempotently credit a verified AdminShops out-of-stock order to the wallet."""
+    async with Session() as s:
+        async with s.begin():
+            o = await s.scalar(select(Order).where(Order.order_id == order_id).with_for_update())
+            if not o:
+                return None
+            if o.status == "REFUNDED":
+                return {"credited": False, "already_refunded": True, "user_id": o.user_id, "amount": float(o.amount_inr)}
+            # Never refund an order that has completed or reached an unknown terminal state.
+            if o.status not in ("ADMINSHOPS_PROCESSING", "ADMINSHOPS_PENDING") or str(o.key_text or "").strip():
+                return None
+            user = await s.scalar(select(User).where(User.user_id == o.user_id).with_for_update())
+            if not user:
+                raise ValueError("Customer account not found")
+            reference = f"ORDER_REFUND:{order_id}"
+            existing = await s.scalar(select(WalletTransaction.id).where(WalletTransaction.reference_id == reference))
+            amount = round(float(o.amount_inr), 2)
+            if existing:
+                o.status = "REFUNDED"
+                o.adminshops_note = f"Automatic AdminShops out-of-stock refund reconciled: {str(supplier_note or '')[:1800]}"
+                return {"credited": False, "already_refunded": True, "user_id": o.user_id, "amount": amount}
+            user.wallet_balance = round(float(user.wallet_balance or 0) + amount, 2)
+            s.add(WalletTransaction(user_id=o.user_id, amount=amount, kind="CREDIT",
+                                   note=f"AdminShops out-of-stock refund {order_id}", admin_id=None, reference_id=reference))
+            o.status = "REFUNDED"
+            o.adminshops_note = f"Automatic AdminShops out-of-stock refund: {str(supplier_note or '')[:1800]}"
+            return {"credited": True, "already_refunded": False, "user_id": o.user_id, "amount": amount}
+
+async def reopen_adminshops_delivery_failed(order_id, note):
+    """Keep a generated key pending for admin retry if Telegram delivery fails."""
+    async with Session() as s:
+        async with s.begin():
+            o = await s.scalar(select(Order).where(Order.order_id == order_id).with_for_update())
+            if not o or o.status != "PAID" or not str(o.key_text or "").strip():
+                return False
+            o.status = "ADMINSHOPS_PENDING"
+            o.adminshops_note = str(note or "Generated key saved; customer delivery needs retry")[:2000]
+            return True
 
 async def refund_adminshops_pending(order_id, admin_id):
     async with Session() as s:
         async with s.begin():
             o = await s.scalar(select(Order).where(Order.order_id == order_id).with_for_update())
-            if not o or o.status != "ADMINSHOPS_PENDING":
+            if not o or o.status != "ADMINSHOPS_PENDING" or str(o.key_text or "").strip():
                 return None
             user = await s.scalar(select(User).where(User.user_id == o.user_id).with_for_update())
             if not user:
@@ -768,7 +803,7 @@ async def refund_adminshops_pending(order_id, admin_id):
 async def list_adminshops_pending_orders(limit=50):
     async with Session() as s:
         rows = (await s.execute(select(Order, User, Product, ProductPlan).join(User, User.user_id == Order.user_id).outerjoin(Product, Product.id == Order.product_id).outerjoin(ProductPlan, ProductPlan.id == Order.plan_id).where(Order.status == "ADMINSHOPS_PENDING").order_by(Order.created_at.asc()).limit(max(1, min(int(limit), 100))))).all()
-        return [{"order_id":o.order_id,"user_id":o.user_id,"username":u.username,"full_name":u.full_name,"amount_inr":float(o.amount_inr),"payment_method":o.payment_method,"duration":o.duration,"quantity":o.quantity,"product_name":p.name if p else "Product","adminshops_pid":pl.adminshops_pid if pl else None,"request_key":o.adminshops_request_key,"note":o.adminshops_note,"created_at":o.created_at} for o,u,p,pl in rows]
+        return [{"order_id":o.order_id,"user_id":o.user_id,"username":u.username,"full_name":u.full_name,"amount_inr":float(o.amount_inr),"payment_method":o.payment_method,"duration":o.duration,"quantity":o.quantity,"product_name":p.name if p else "Product","adminshops_pid":pl.adminshops_pid if pl else None,"request_key":o.adminshops_request_key,"note":o.adminshops_note,"has_saved_key":bool(str(o.key_text or "").strip()),"created_at":o.created_at} for o,u,p,pl in rows]
 
 async def add_referral_stock(reward_type, keys):
     reward_type=(reward_type or "").strip().upper()
