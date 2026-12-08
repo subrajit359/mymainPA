@@ -1,4 +1,4 @@
-import asyncio, os, logging, html, time, hashlib, math, uuid
+import asyncio, os, logging, html, time, hashlib, math, uuid, re
 import aiohttp
 from collections import deque, OrderedDict
 from datetime import datetime, timedelta, timezone
@@ -11,7 +11,7 @@ from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKe
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
 from aiogram import BaseMiddleware
-from config import BOT_TOKEN, ADMIN_IDS, PUBLIC_BASE_URL, FAMGATEWAY_API_KEY
+from config import BOT_TOKEN, ADMIN_IDS, PUBLIC_BASE_URL, FAMGATEWAY_API_KEY, ADMIN_NOTIFICATION_BOT_TOKEN
 from db import (init_db, close_db, is_user_banned, get_or_create_user, list_categories, list_products, get_product, get_plan,
                 create_order, get_order, fulfill_paid_order, credit_wallet_for_no_stock, add_product, add_plan, add_stock, create_topup_order, fulfill_wallet_topup, set_famgateway_order_id, get_order_by_famgateway_id,
                 list_orders, get_user, pay_wallet, expire_order, dashboard_stats, search_users,
@@ -24,6 +24,13 @@ from famgateway import create_qr as fam_create_qr, verify_payment as fam_verify_
 logging.basicConfig(level=logging.INFO)
 log=logging.getLogger("panel_army")
 bot=Bot(BOT_TOKEN,default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+# This bot is send-only: it never broadcasts to, or replies to, ordinary users.
+# Telegram requires each admin to press /start once before this bot can DM them.
+admin_notify_bot = None
+if ADMIN_NOTIFICATION_BOT_TOKEN and ADMIN_NOTIFICATION_BOT_TOKEN != BOT_TOKEN:
+    admin_notify_bot = Bot(ADMIN_NOTIFICATION_BOT_TOKEN,default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+elif ADMIN_NOTIFICATION_BOT_TOKEN == BOT_TOKEN:
+    log.warning("ADMIN_NOTIFICATION_BOT_TOKEN must be a separate bot token; admin notification bot disabled")
 dp=Dispatcher()
 
 class CheckoutState(StatesGroup):
@@ -52,6 +59,163 @@ class AdminState(StatesGroup):
     broadcast_confirm=State()
 
 def is_admin(user_id:int)->bool:return user_id in ADMIN_IDS
+
+_admin_notification_delivered = OrderedDict()
+
+
+def _remember_admin_notification(key):
+    _admin_notification_delivered[key] = time.time()
+    _admin_notification_delivered.move_to_end(key)
+    while len(_admin_notification_delivered) > 3000:
+        _admin_notification_delivered.popitem(last=False)
+
+
+def _alert_time_ist():
+    return datetime.now(timezone(timedelta(hours=5, minutes=30))).strftime("%d-%b-%Y %I:%M:%S %p IST")
+
+
+async def send_admin_notification(message_text, event_key=None):
+    """Send private, deduplicated operational alerts only to configured ADMIN_IDS."""
+    if not admin_notify_bot or not ADMIN_IDS:
+        return False
+    sent_or_already_sent = 0
+    for admin_id in sorted(ADMIN_IDS):
+        delivery_key = f"{event_key}:{admin_id}" if event_key else None
+        if delivery_key and delivery_key in _admin_notification_delivered:
+            sent_or_already_sent += 1
+            continue
+        for attempt in range(3):
+            try:
+                await asyncio.wait_for(admin_notify_bot.send_message(admin_id, message_text), timeout=12)
+                sent_or_already_sent += 1
+                if delivery_key:
+                    _remember_admin_notification(delivery_key)
+                break
+            except Exception as exc:
+                error_name = type(exc).__name__
+                retry_after = getattr(exc, "retry_after", None)
+                if hasattr(retry_after, "total_seconds"):
+                    retry_after = retry_after.total_seconds()
+                retryable = error_name in ("TelegramRetryAfter", "TelegramNetworkError", "TelegramServerError", "TimeoutError")
+                if retryable and attempt < 2:
+                    delay = min(float(retry_after or (0.5 * (attempt + 1))), 5.0)
+                    log.warning("Temporary admin notification failure for admin %s; retrying in %.1fs: %s", admin_id, delay, exc)
+                    await asyncio.sleep(delay)
+                    continue
+                log.warning("Admin notification delivery failed for admin %s: %s", admin_id, exc)
+                break
+    return sent_or_already_sent > 0
+
+async def _admin_user_fields(user_id):
+    user = await get_user(user_id)
+    username = f"@{user['username']}" if user and user.get("username") else "None"
+    full_name = (user or {}).get("full_name") or "Unknown"
+    return user, (f"👤 User Id: <code>{int(user_id)}</code>\n"
+                  f"👤 User Name: {html.escape(str(username))}\n"
+                  f"👤 Name: {html.escape(str(full_name))}")
+
+async def notify_new_user_verified(user_id, phone_display):
+    stats = await dashboard_stats()
+    _, identity = await _admin_user_fields(user_id)
+    msg = ("🚨 <b>NEW USER VERIFY ALERT</b>\n"
+           "━━━━━━━━━━━━━━━━━━━━\n"
+           f"{identity}\n"
+           f"✅ Verification Number: <code>{html.escape(str(phone_display))}</code>\n\n"
+           f"✏️ Total Bot Users: <b>{int(stats.get('users', 0))}</b>\n"
+           f"🕒 {_alert_time_ist()}\n"
+           "━━━━━━━━━━━━━━━━━━━━")
+    await send_admin_notification(msg, f"verify:{user_id}")
+
+async def notify_new_purchase_pending(order, plan, user_id):
+    _, identity = await _admin_user_fields(user_id)
+    product = (plan or {}).get("product_name") or "Product"
+    duration = (plan or {}).get("duration") or (order or {}).get("duration") or "—"
+    msg = ("🚨 <b>NEW PURCHASE ALERT</b>\n"
+           "━━━━━━━━━━━━━━━━━━━━\n"
+           f"{identity}\n"
+           f"✅ Product: {html.escape(str(product))}\n"
+           f"⏱ Validity: {html.escape(str(duration))}\n"
+           f"💰 Price: ₹{float(order.get('amount_inr') or 0):.2f}\n"
+           f"🆔 Order ID: <code>{html.escape(str(order.get('order_id') or '—'))}</code>\n"
+           "⏳ Status: Awaiting payment verification\n"
+           f"🕒 {_alert_time_ist()}\n"
+           "━━━━━━━━━━━━━━━━━━━━")
+    await send_admin_notification(msg, f"purchase_pending:{order.get('order_id')}")
+
+async def notify_new_deposit_pending(order, user_id):
+    _, identity = await _admin_user_fields(user_id)
+    msg = ("🚨 <b>NEW DEPOSIT ALERT</b>\n"
+           "━━━━━━━━━━━━━━━━━━━━\n"
+           f"{identity}\n"
+           f"💰 Amount: ₹{float(order.get('amount_inr') or 0):.2f}\n"
+           "🚫 Paid by: FamGateway UPI\n"
+           f"🆔 Reference: <code>{html.escape(str(order.get('order_id') or '—'))}</code>\n"
+           "⏳ Status: Awaiting payment verification\n"
+           f"🕒 {_alert_time_ist()}\n"
+           "━━━━━━━━━━━━━━━━━━━━")
+    await send_admin_notification(msg, f"deposit_pending:{order.get('order_id')}")
+
+async def notify_payment_success(order, paid_by="FamGateway UPI"):
+    if not order:
+        return
+    _, identity = await _admin_user_fields(order.get("user_id"))
+    is_topup = str(order.get("payment_method") or "").upper() in ("TOPUP", "FAM_TOPUP")
+    alert_title = "NEW WALLET TOP-UP SUCCESS ALERT" if is_topup else "NEW PAYMENT SUCCESS ALERT"
+    msg = (f"🚨 <b>{alert_title}</b>\n"
+           "━━━━━━━━━━━━━━━━━━━━\n"
+           f"{identity}\n"
+           f"💰 Amount: ₹{float(order.get('amount_inr') or 0):.2f}\n"
+           f"🚫 Paid by: {html.escape(str(paid_by))}\n"
+           f"🆔 Reference: <code>{html.escape(str(order.get('order_id') or '—'))}</code>\n"
+           "🎉 Status: Payment Verified\n"
+           f"🕒 {_alert_time_ist()}\n"
+           "━━━━━━━━━━━━━━━━━━━━")
+    await send_admin_notification(msg, f"payment_success:{order.get('order_id')}")
+
+async def notify_purchase_success(order, key_text, plan=None, paid_by=None):
+    if not order:
+        return
+    _, identity = await _admin_user_fields(order.get("user_id"))
+    plan = plan or (await get_plan(order.get("plan_id")) if order.get("plan_id") else None)
+    product = (plan or {}).get("product_name") or order.get("product_name") or "Product"
+    duration = order.get("duration") or (plan or {}).get("duration") or "—"
+    payment_label = paid_by or ("Wallet" if order.get("payment_method") == "WALLET" else "FamGateway UPI")
+    safe_key = html.escape(str(key_text or "").strip())
+    msg = ("✉️ <b>NEW PURCHASE SUCCESS ALERT</b>\n"
+           "━━━━━━━━━━━━━━━━━━━━\n"
+           f"{identity}\n"
+           f"✅ Product: {html.escape(str(product))}\n"
+           f"⏱ Validity: {html.escape(str(duration))}\n"
+           f"💰 Paid: ₹{float(order.get('amount_inr') or 0):.2f}\n"
+           f"🚫 Paid by: {html.escape(str(payment_label))}\n"
+           f"🔑 Key Issued: <code>{safe_key}</code>\n"
+           f"🆔 Order ID: <code>{html.escape(str(order.get('order_id') or '—'))}</code>\n"
+           f"🕒 {_alert_time_ist()}\n"
+           "━━━━━━━━━━━━━━━━━━━━")
+    await send_admin_notification(msg, f"purchase_success:{order.get('order_id')}")
+
+async def notify_api_product_failure(order, note, status_label=None):
+    if not order:
+        return
+    user, identity = await _admin_user_fields(order.get("user_id"))
+    plan = await get_plan(order.get("plan_id")) if order.get("plan_id") else None
+    product = (plan or {}).get("product_name") or "Unknown product"
+    wallet = float((user or {}).get("wallet_balance") or 0)
+    status_text = status_label or str(order.get("status") or "Pending")
+    msg = ("🚨 <b>NEW API PRODUCT ALERT</b>\n"
+           "━━━━━━━━━━━━━━━━━━━━\n"
+           f"{identity}\n"
+           f"🛒 Product: {html.escape(str(product))}\n"
+           f"💰 Amount: ₹{float(order.get('amount_inr') or 0):.2f}\n"
+           f"💸 Current Balance: ₹{wallet:.2f}\n"
+           f"🚫 Paid by: {html.escape(str(order.get('payment_method') or '—'))}\n"
+           f"➡️ Order ID: <code>{html.escape(str(order.get('order_id') or '—'))}</code>\n"
+           f"⏳ Status: {html.escape(str(status_text))}\n"
+           f"🔥 Error: {html.escape(str(note or 'Unknown error')[:1200])}\n"
+           f"🕒 {_alert_time_ist()}\n"
+           "━━━━━━━━━━━━━━━━━━━━")
+    failure_fingerprint = hashlib.sha256(str(note or '').encode()).hexdigest()[:12]
+    await send_admin_notification(msg, f"api_failure:{order.get('order_id')}:{status_text}:{failure_fingerprint}")
 
 async def famgateway_payment_confirmed(order):
     fam_order_id = str(order.get("famgateway_order_id") or "")
@@ -93,7 +257,7 @@ async def broadcast_purchase_feedback(order, key_text, plan=None):
         markup = None
         if product_id:
             markup = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(
-                text="🛒 BUY THIS PANEL", callback_data=f"feedproduct:{int(product_id)}"
+                text="🛒 BUY THIS PANEL", callback_data=f"feedproduct:{int(product_id)}", style="success"
             )]])
         recipients = await broadcast_user_ids()
         if not recipients:
@@ -132,6 +296,7 @@ async def deliver_famgateway_order(order):
         credited = await fulfill_wallet_topup(order_id)
         if credited and credited.get("credited"):
             await bot.send_message(order["user_id"], f"✅ <b>Wallet Top-up Successful!</b>\n\n💰 ₹{credited['amount']:.2f} has been added to your wallet.")
+            await notify_payment_success(order, "FamGateway UPI")
         return
     if order.get("status") == "PAID_NO_STOCK":
         if await adminshops_generate_for_order(order):
@@ -140,11 +305,15 @@ async def deliver_famgateway_order(order):
         if refund and refund.get("credited"):
             text, kb = no_stock_refund_message(refund["amount"])
             await bot.send_message(order["user_id"], text, reply_markup=kb)
+            await notify_payment_success(order, "FamGateway UPI")
+            await notify_api_product_failure({**order, "status": "REFUNDED"}, "No local stock and no AdminShops PID was configured; payment was credited to the wallet.", "Delivery Failed — Wallet Credited")
         return
     result = await fulfill_paid_order(order_id)
     if result and result.get("key_text"):
         plan = await get_plan(order["plan_id"]) if order.get("plan_id") else None
         await bot.send_message(order["user_id"], success_message(plan["product_name"] if plan else "Product", order["duration"], order["quantity"], result["key_text"]))
+        await notify_payment_success(order, "FamGateway UPI")
+        await notify_purchase_success({**order, **result}, result["key_text"], plan, "FamGateway UPI")
         await broadcast_purchase_feedback({**order, **result}, result["key_text"], plan)
         await notify_referral_reward(order["user_id"])
     elif result and not result.get("key_text") and not result.get("already_paid"):
@@ -155,6 +324,8 @@ async def deliver_famgateway_order(order):
         if refund and refund.get("credited"):
             text, kb = no_stock_refund_message(refund["amount"])
             await bot.send_message(order["user_id"], text, reply_markup=kb)
+            await notify_payment_success(order, "FamGateway UPI")
+            await notify_api_product_failure({**order, "status": "REFUNDED"}, "No local stock and no AdminShops PID was configured; payment was credited to the wallet.", "Delivery Failed — Wallet Credited")
 
 
 async def monitor_famgateway_order(order_id: str):
@@ -483,12 +654,18 @@ async def save_start_contact(message:Message,state:FSMContext):
     if contact.user_id != message.from_user.id:
         await message.answer("Please use the button to share your own Telegram contact.")
         return
-    phone="".join(ch for ch in (contact.phone_number or "") if ch.isdigit())
-    if len(phone)==12 and phone.startswith("91"):phone=phone[2:]
-    if len(phone)!=10 or phone[0] not in "6789":
-        await message.answer("Please share a valid Indian mobile number using the button.")
+    raw_phone = str(contact.phone_number or "").strip()
+    phone_digits = re.sub(r"\D", "", raw_phone)
+    # Telegram shares the user's international phone number. E.164 allows 7–15 digits.
+    # Keep Indian numbers in the existing 10-digit format for FamGateway compatibility;
+    # store other countries with their calling code (e.g. Nepal 977xxxxxxxxx).
+    if not (7 <= len(phone_digits) <= 15) or phone_digits.startswith("0"):
+        await message.answer("Please share a valid international mobile number using the button, including your country code.")
         return
+    phone = phone_digits[2:] if len(phone_digits) == 12 and phone_digits.startswith("91") else phone_digits
+    phone_display = ("+" + phone_digits) if raw_phone.startswith("+") or len(phone_digits) > 10 else phone_digits
     await set_user_phone(message.from_user.id,phone)
+    await notify_new_user_verified(message.from_user.id, phone_display)
     await state.clear()
     await message.answer("🛡️ <b>Identity Confirmed Successfully!</b>\n\n✅ Your phone number has been verified.\n🔒 Your account is now protected.\n⚡ You can now shop and receive instant key delivery.",reply_markup=ReplyKeyboardRemove())
     user=await get_user(message.from_user.id)
@@ -716,6 +893,7 @@ async def refund_adminshops_out_of_stock_order(order, request_key, supplier_note
             # Wallet credit is already committed; a Telegram delivery failure must not
             # turn a refunded order back into a pending supplier order.
             log.exception("Out-of-stock refund notification could not be delivered for order %s", order["order_id"])
+        await notify_api_product_failure({**order, "status": "REFUNDED"}, supplier_note, "Delivery Failed — Fully Refunded")
         log.info("AdminShops explicit out-of-stock refund completed for order %s", order["order_id"])
     elif result and result.get("already_refunded"):
         log.info("AdminShops order %s was already refunded", order["order_id"])
@@ -805,6 +983,9 @@ async def adminshops_generate_for_order(order):
                 await notify_adminshops_pending(latest, note)
                 log.exception("AdminShops key generated but customer delivery failed for order %s", order["order_id"])
                 return True
+            payment_label = "Wallet" if order.get("payment_method") == "WALLET" else "FamGateway UPI"
+            await notify_payment_success(completed, payment_label)
+            await notify_purchase_success(completed, completed["key_text"], latest_plan, payment_label)
             await broadcast_purchase_feedback(completed, completed["key_text"], latest_plan)
             await notify_referral_reward(completed["user_id"])
         return True
@@ -849,15 +1030,8 @@ async def adminshops_generate_for_order(order):
 
 async def notify_adminshops_pending(order,note):
     if not order:return
-    msg=("⚠️ <b>AdminShops Order Pending</b>\n\n"
-         f"Order: <code>{html.escape(str(order['order_id']))}</code>\n"
-         f"Customer ID: <code>{order['user_id']}</code>\n"
-         f"Amount: ₹{float(order['amount_inr']):.2f}\n"
-         f"Payment: {html.escape(str(order['payment_method']))}\n"
-         f"Reason: {html.escape(str(note))}\n\nUse /pendingorders to resolve this order.")
-    for admin_id in ADMIN_IDS:
-        try: await bot.send_message(admin_id,msg)
-        except Exception: log.exception("Could not notify admin about pending AdminShops order")
+    # All operational details go to the dedicated private notification bot.
+    await notify_api_product_failure(order, note, "Delivery Failed — Awaiting Admin Review")
 
 
 async def notify_referral_reward(referred_user_id):
@@ -893,12 +1067,14 @@ async def wallet_pay(call:CallbackQuery):
             if refund and refund.get("credited"):
                 text,kb=no_stock_refund_message(refund["amount"])
                 await call.message.answer(text,reply_markup=kb)
+                await notify_api_product_failure({**latest, "status": "REFUNDED"}, "No local stock and no AdminShops PID was configured; wallet purchase was refunded.", "Delivery Failed — Fully Refunded")
             else:
                 await call.message.answer("Your wallet payment was already returned.")
         else:
             await call.message.answer(success_message(result['product_name'],result['duration'],result['quantity'],result['key_text']))
             wallet_order = await get_order(result.get("order_id")) if result.get("order_id") else None
             if wallet_order:
+                await notify_purchase_success({**wallet_order, **result}, result['key_text'], paid_by="Wallet")
                 await broadcast_purchase_feedback({**wallet_order, **result}, result['key_text'])
             await notify_referral_reward(call.from_user.id)
     except ValueError as e:
@@ -937,6 +1113,7 @@ async def upi_begin(call:CallbackQuery,state:FSMContext):
         note=f"Panel Army {order['order_id']} · {p['product_name']} {p['duration']}"
         payment=await fam_create_qr(amount,call.from_user.full_name or f"user{call.from_user.id}",user['phone'],note)
         await set_famgateway_order_id(order['order_id'],payment['order_id'])
+        await notify_new_purchase_pending({**order, "amount_inr": amount}, p, call.from_user.id)
         caption=(f"💸 <b>PAYMENT FOR {html.escape(p['product_name'])} ({html.escape(p['duration'])})</b>\n"
                  f"📦 Quantity: {quantity} key(s)\n"
                  f"💰 Total Amount: <b>₹{payment['amount']:.2f}</b>\n"
@@ -1032,6 +1209,7 @@ async def start_topup_payment(message:Message,amount:float,user_id=None,customer
     try:
         payment=await fam_create_qr(amount,customer_name,u['phone'],f"Panel Army wallet top-up {order['order_id']}")
         await set_famgateway_order_id(order['order_id'],payment['order_id'])
+        await notify_new_deposit_pending({**order, "amount_inr": amount}, user_id)
         caption=(f"💰 <b>WALLET TOP-UP</b>\n"
                  f"💰 Total Amount: <b>₹{payment['amount']:.2f}</b>\n"
                  f"🆔 Ref ID: <code>{order['order_id']}</code>\n\n"
@@ -2048,6 +2226,7 @@ async def admin_button_input(message:Message,state:FSMContext):
                     await reopen_adminshops_delivery_failed(order_id,f"Admin entered key, but Telegram delivery failed ({type(exc).__name__}); saved key retained.")
                     await message.answer("⚠️ Telegram delivery failed. Order moved back to Pending; use Retry Delivery of Saved Key after resolving the issue.")
                     return
+                await notify_purchase_success(completed, completed["key_text"], plan, "Admin Released")
                 await broadcast_purchase_feedback(completed, completed["key_text"], plan)
                 await notify_referral_reward(completed["user_id"])
                 await admin_log(message.from_user.id,"ADMINSHOPS_MANUAL_DELIVERY",order_id)
@@ -2624,6 +2803,7 @@ async def adminshops_retry_saved_key(call:CallbackQuery):
         return
     completed=await complete_adminshops_order(order_id,order["key_text"],None)
     if completed:
+        await notify_purchase_success(completed,completed["key_text"],plan,"Admin Released")
         await broadcast_purchase_feedback(completed,completed["key_text"],plan)
         await notify_referral_reward(completed["user_id"])
         await admin_log(call.from_user.id,"ADMINSHOPS_SAVED_KEY_REDELIVERY",order_id)
@@ -2858,6 +3038,21 @@ async def run_webhook_server():
 
 async def main():
     await init_db()
+    if admin_notify_bot:
+        try:
+            notify_me = await admin_notify_bot.get_me()
+            log.info("Admin notification bot configured: @%s; notifications go only to ADMIN_IDS", notify_me.username)
+            await send_admin_notification(
+                "🟢 <b>PANEL ARMY NOTIFICATION BOT ONLINE</b>\n"
+                "━━━━━━━━━━━━━━━━━━━━\n"
+                f"🤖 Bot: @{html.escape(notify_me.username or 'unknown')}\n"
+                f"👑 Configured admins: <b>{len(ADMIN_IDS)}</b>\n"
+                f"🕒 {_alert_time_ist()}\n"
+                "━━━━━━━━━━━━━━━━━━━━",
+                f"startup:{int(time.time())}"
+            )
+        except Exception:
+            log.exception("Admin notification bot token is invalid or unavailable")
     await bot.set_my_commands([BotCommand(command="start",description="Open Shop Menu")])
     runner=await run_webhook_server()
     recovery_task=asyncio.create_task(recover_famgateway_orders_on_startup())
@@ -2870,5 +3065,7 @@ async def main():
         await close_famgateway_session()
         await close_db()
         await bot.session.close()
+        if admin_notify_bot:
+            await admin_notify_bot.session.close()
 
 if __name__=="__main__":asyncio.run(main())

@@ -54,7 +54,7 @@ class User(Base):
     is_banned: Mapped[bool] = mapped_column(Boolean, default=False)
     wallet_balance: Mapped[float] = mapped_column(Numeric(12,2), default=0)
     is_reseller: Mapped[bool] = mapped_column(Boolean, default=False)
-    phone: Mapped[str | None] = mapped_column(String(10))
+    phone: Mapped[str | None] = mapped_column(String(16))
     referred_by: Mapped[int | None] = mapped_column(BigInteger, index=True)
     referral_rewarded: Mapped[bool] = mapped_column(Boolean, default=False)
 
@@ -232,7 +232,8 @@ async def init_db():
         migrations = [
             "ALTER TABLE users ADD COLUMN IF NOT EXISTS wallet_balance NUMERIC(12,2) NOT NULL DEFAULT 0",
             "ALTER TABLE users ADD COLUMN IF NOT EXISTS is_reseller BOOLEAN NOT NULL DEFAULT FALSE",
-            "ALTER TABLE users ADD COLUMN IF NOT EXISTS phone VARCHAR(10)",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS phone VARCHAR(16)",
+            "ALTER TABLE users ALTER COLUMN phone TYPE VARCHAR(16)",
             "ALTER TABLE users ADD COLUMN IF NOT EXISTS referred_by BIGINT",
             "ALTER TABLE users ADD COLUMN IF NOT EXISTS referral_rewarded BOOLEAN NOT NULL DEFAULT FALSE",
             "ALTER TABLE wallet_transactions ADD COLUMN IF NOT EXISTS reference_id VARCHAR(100)",

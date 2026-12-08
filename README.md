@@ -39,3 +39,22 @@ The startup migration adds the FamGateway order reference and unique index witho
 ## Important
 
 Live FamGateway merchant access, Railway deployment, Telegram delivery and real-money transactions cannot be tested from this build environment. Confirm the provider's terms and that your product category is permitted before accepting payments. Never share your API key, bot token or database URL.
+
+## Private admin notification bot (optional)
+
+1. Create a separate Telegram bot with @BotFather.
+2. Add its token to Railway as `ADMIN_NOTIFICATION_BOT_TOKEN`.
+3. Keep the existing `ADMIN_IDS` variable set to the numeric Telegram IDs of admins only.
+4. Each admin must open the new notification bot and press **Start** once.
+
+The notification bot is send-only and sends operational alerts only to IDs in `ADMIN_IDS`. It does not poll updates or send notifications to users who start it. If the token is omitted, the shop bot continues to run normally and these separate-bot alerts stay disabled.
+
+Notification improvements in this build:
+- Sends a startup/online alert after the notification bot token is validated.
+- Adds an India Standard Time timestamp to operational alerts.
+- Retries temporary Telegram network/server/rate-limit delivery errors up to 3 attempts; permanent errors (for example, an admin has not pressed Start) are logged without blocking checkout or payment processing.
+- Suppresses duplicate copies of the same event per admin while the process remains running. This lightweight deduplication cache is in-memory and resets after a Railway restart.
+- Separates successful wallet top-up alerts from ordinary payment-success alerts.
+- Routes AdminShops delivery-failure/pending alerts through the dedicated notification bot rather than sending a second copy from the customer-facing shop bot.
+
+Phone verification accepts international Telegram contact numbers (7–15 digits). Existing Indian numbers remain stored in their legacy 10-digit format; the phone column is widened additively without deleting existing values.
