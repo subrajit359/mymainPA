@@ -10,6 +10,8 @@ Required:
 - `DATABASE_URL`
 - `FAMGATEWAY_API_KEY`
 - `PUBLIC_BASE_URL` — public HTTPS Railway domain, without a trailing slash
+- `ADMINSHOPS_API_TOKEN` — required for API-backed plans and Central Manager catalog fetching
+- `CENTRAL_MANAGER_API_KEY` — optional shared secret used by the separate Central Manager website to connect to this bot
 
 Optional PostgreSQL pool tuning:
 - `DB_POOL_SIZE` (default 5)
@@ -58,3 +60,24 @@ Notification improvements in this build:
 - Routes AdminShops delivery-failure/pending alerts through the dedicated notification bot rather than sending a second copy from the customer-facing shop bot.
 
 Phone verification accepts international Telegram contact numbers (7–15 digits). Existing Indian numbers remain stored in their legacy 10-digit format; the phone column is widened additively without deleting existing values.
+
+
+## Seller / reseller roles
+
+- User, Seller and Reseller prices are stored separately per plan.
+- Existing `is_reseller` accounts remain resellers; the additive migration adds `is_seller` without changing existing users.
+- Seller and Reseller registration fees and wallet cashback percentages are configurable from Admin → Settings. Defaults are ₹100 fee / 80% cashback for each role until changed.
+- Role upgrade charges the gross configured fee and credits cashback in the same database transaction, with unique wallet ledger references to prevent duplicate processing.
+
+## Guild Glory
+
+- Plans marked `needs_guild_id` ask the customer for a numeric Guild ID in the Panel Army bot.
+- The Guild ID is validated before payment; quantity is fixed to one.
+- The bot submits the Guild ID with the generation request, tracks the launch status, and credits the full order amount to the customer's wallet only after the provider reports a failed launch with `refunded: true`.
+- Customer messages use Panel Army branding and do not expose supplier names, API URLs, tokens, PIDs or backend response details.
+
+## Panel Army Central Manager (separate website)
+
+The `central-manager/` folder contains a React dashboard and Node.js API for managing independently hosted bots. Deploy `central-manager/backend` to Railway and `central-manager/frontend` to Vercel; follow `central-manager/README.md`. Add `CENTRAL_MANAGER_API_KEY` to this bot's Railway variables, then connect it using the bot's public HTTPS base URL and that secret key. The website stores bot secrets encrypted and asks each bot's own server to fetch and apply catalog changes.
+
+The first completed receiver adapter is Panel Army. Other bots must implement the API contract in `central-manager/EXTERNAL_BOT_INTEGRATION.md` with a database-specific adapter before they can be connected.

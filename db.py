@@ -1,4 +1,4 @@
-import os, secrets
+import os, secrets, re, math
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from datetime import datetime, timezone, timedelta
 from sqlalchemy import BigInteger, Boolean, DateTime, ForeignKey, Integer, Numeric, String, Text, select, func, text, or_, delete, update, literal
@@ -65,6 +65,7 @@ class User(Base):
     is_banned: Mapped[bool] = mapped_column(Boolean, default=False)
     wallet_balance: Mapped[float] = mapped_column(Numeric(12,2), default=0)
     is_reseller: Mapped[bool] = mapped_column(Boolean, default=False)
+    is_seller: Mapped[bool] = mapped_column(Boolean, default=False)
     phone: Mapped[str | None] = mapped_column(String(16))
     referred_by: Mapped[int | None] = mapped_column(BigInteger, index=True)
     referral_rewarded: Mapped[bool] = mapped_column(Boolean, default=False)
@@ -90,6 +91,7 @@ class Product(Base):
     category: Mapped[str] = mapped_column(String(100), default="Other Products")
     game: Mapped[str] = mapped_column(String(80), default="Free Fire", nullable=False)
     maintenance: Mapped[bool] = mapped_column(Boolean, default=False)
+    listing_source: Mapped[str] = mapped_column(String(16), default="MANUAL", nullable=False)
 
 class ProductPlan(Base):
     __tablename__ = "product_plans"
@@ -100,6 +102,8 @@ class ProductPlan(Base):
     price_usd: Mapped[float] = mapped_column(Numeric(10,2), default=0)
     reseller_price_inr: Mapped[float] = mapped_column(Numeric(10,2), default=0)
     reseller_price_usd: Mapped[float] = mapped_column(Numeric(10,2), default=0)
+    seller_price_inr: Mapped[float] = mapped_column(Numeric(10,2), default=0)
+    needs_guild_id: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     active: Mapped[bool] = mapped_column(Boolean, default=True)
     adminshops_pid: Mapped[str | None] = mapped_column(String(80), nullable=True)
 
@@ -195,6 +199,9 @@ class Order(Base):
     payment_method: Mapped[str] = mapped_column(String(20), default="FAM")
     adminshops_request_key: Mapped[str | None] = mapped_column(String(100), nullable=True)
     adminshops_note: Mapped[str | None] = mapped_column(Text, nullable=True)
+    guild_id: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    adminshops_launch_id: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    adminshops_launch_state: Mapped[str | None] = mapped_column(String(20), nullable=True)
 
 async def init_db():
     async with engine.begin() as conn:
@@ -243,6 +250,7 @@ async def init_db():
         migrations = [
             "ALTER TABLE users ADD COLUMN IF NOT EXISTS wallet_balance NUMERIC(12,2) NOT NULL DEFAULT 0",
             "ALTER TABLE users ADD COLUMN IF NOT EXISTS is_reseller BOOLEAN NOT NULL DEFAULT FALSE",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS is_seller BOOLEAN NOT NULL DEFAULT FALSE",
             "ALTER TABLE users ADD COLUMN IF NOT EXISTS phone VARCHAR(16)",
             "ALTER TABLE users ALTER COLUMN phone TYPE VARCHAR(16)",
             "ALTER TABLE users ADD COLUMN IF NOT EXISTS referred_by BIGINT",
@@ -256,6 +264,12 @@ async def init_db():
             "UPDATE products SET game = 'Free Fire' WHERE game IS NULL OR btrim(game) = ''",
             "CREATE INDEX IF NOT EXISTS ix_products_active_game_category_id ON products (active, game, category, id)",
             "ALTER TABLE products ADD COLUMN IF NOT EXISTS maintenance BOOLEAN NOT NULL DEFAULT FALSE",
+            "ALTER TABLE products ADD COLUMN IF NOT EXISTS listing_source VARCHAR(16) NOT NULL DEFAULT 'MANUAL'",
+            "ALTER TABLE product_plans ADD COLUMN IF NOT EXISTS seller_price_inr NUMERIC(10,2) NOT NULL DEFAULT 0",
+            "ALTER TABLE product_plans ADD COLUMN IF NOT EXISTS needs_guild_id BOOLEAN NOT NULL DEFAULT FALSE",
+            "ALTER TABLE orders ADD COLUMN IF NOT EXISTS guild_id VARCHAR(40)",
+            "ALTER TABLE orders ADD COLUMN IF NOT EXISTS adminshops_launch_id VARCHAR(80)",
+            "ALTER TABLE orders ADD COLUMN IF NOT EXISTS adminshops_launch_state VARCHAR(20)",
             "ALTER TABLE product_plans ADD COLUMN IF NOT EXISTS adminshops_pid VARCHAR(80)",
             "ALTER TABLE orders ADD COLUMN IF NOT EXISTS adminshops_request_key VARCHAR(100)",
             "ALTER TABLE orders ADD COLUMN IF NOT EXISTS adminshops_note TEXT",
@@ -309,7 +323,7 @@ async def get_or_create_user(user_id, username, full_name):
 async def get_user(user_id):
     async with Session() as s:
         u = await s.get(User, user_id)
-        return {"user_id":u.user_id,"username":u.username,"full_name":u.full_name,"created_at":u.created_at,"wallet_balance":float(u.wallet_balance or 0),"is_reseller":u.is_reseller,"is_banned":u.is_banned,"phone":u.phone} if u else None
+        return {"user_id":u.user_id,"username":u.username,"full_name":u.full_name,"created_at":u.created_at,"wallet_balance":float(u.wallet_balance or 0),"is_reseller":u.is_reseller,"is_seller":u.is_seller,"is_banned":u.is_banned,"phone":u.phone} if u else None
 
 async def is_user_banned(user_id):
     async with Session() as s:
@@ -448,6 +462,8 @@ async def list_products(category=None, include_empty=False, game=None):
                 "price_inr": float(pl.price_inr), "price_usd": float(pl.price_usd),
                 "reseller_price_inr": float(pl.reseller_price_inr),
                 "reseller_price_usd": float(pl.reseller_price_usd),
+                "seller_price_inr": float(pl.seller_price_inr or 0),
+                "needs_guild_id": bool(pl.needs_guild_id),
                 "stock": stock_counts.get(pl.id, 0),
             })
         output = []
@@ -484,6 +500,8 @@ async def get_product(product_id, include_stock=False):
             "price_inr": float(pl.price_inr), "price_usd": float(pl.price_usd),
             "reseller_price_inr": float(pl.reseller_price_inr),
             "reseller_price_usd": float(pl.reseller_price_usd),
+            "seller_price_inr": float(pl.seller_price_inr or 0),
+            "needs_guild_id": bool(pl.needs_guild_id),
             **({"stock": int(stock or 0)} if include_stock else {}),
         } for _, pl, stock in rows if pl is not None]
         return {
@@ -516,32 +534,35 @@ async def get_plan(plan_id, include_stock=False):
             "duration": pl.duration, "price_inr": float(pl.price_inr),
             "price_usd": float(pl.price_usd),
             "reseller_price_inr": float(pl.reseller_price_inr),
-            "reseller_price_usd": float(pl.reseller_price_usd), "stock": int(stock or 0),
+            "reseller_price_usd": float(pl.reseller_price_usd), "seller_price_inr": float(pl.seller_price_inr or 0),
+            "needs_guild_id": bool(pl.needs_guild_id), "stock": int(stock or 0),
             "adminshops_pid": pl.adminshops_pid,
         }
 
-async def create_order(user_id, plan_id, amount, quantity=1, payment_method="FAM"):
+async def create_order(user_id, plan_id, amount, quantity=1, payment_method="FAM", guild_id=None):
     pl=await get_plan(plan_id)
     user=await get_user(user_id)
     if not pl or not user or quantity < 1 or quantity > 100: raise ValueError("Invalid plan, customer or quantity (maximum 100)")
     if pl.get("maintenance"): raise ValueError(f"{pl['product_name']} is under maintenance")
-    expected_unit=pl['reseller_price_inr'] if user.get('is_reseller') else pl['price_inr']
-    if float(expected_unit or 0) <= 0:
+    if pl.get("needs_guild_id") and not (guild_id and str(guild_id).isdigit()): raise ValueError("A valid Guild ID is required")
+    if pl.get("needs_guild_id") and int(quantity) != 1: raise ValueError("Guild Glory orders must have quantity 1")
+    expected_unit=(pl['reseller_price_inr'] if user.get('is_reseller') else (pl.get('seller_price_inr') if user.get('is_seller') else pl['price_inr']))
+    if not math.isfinite(float(expected_unit or 0)) or float(expected_unit or 0) <= 0:
         raise ValueError("Price is not set for your account type")
     expected=round(float(expected_unit)*int(quantity),2)
     amount = round(float(amount), 2)
-    if amount <= 0 or amount > 500000 or abs(amount-expected)>0.009:
+    if not math.isfinite(amount) or not math.isfinite(expected) or amount <= 0 or amount > 500000 or abs(amount-expected)>0.009:
         raise ValueError("Order price validation failed. Please reopen the plan and try again.")
     order_id="PA-"+secrets.token_hex(8).upper()
     async with Session() as s:
-        s.add(Order(order_id=order_id,user_id=user_id,product_id=pl["product_id"],plan_id=plan_id,duration=pl["duration"],quantity=quantity,amount_inr=amount,status="PENDING",payment_method=payment_method))
+        s.add(Order(order_id=order_id,user_id=user_id,product_id=pl["product_id"],plan_id=plan_id,duration=pl["duration"],quantity=quantity,amount_inr=amount,status="PENDING",payment_method=payment_method,guild_id=(str(guild_id) if guild_id else None)))
         await s.commit()
     return {"order_id":order_id}
 
 async def get_order(order_id):
     async with Session() as s:
         o=await s.get(Order,order_id)
-        return {"order_id":o.order_id,"user_id":o.user_id,"product_id":o.product_id,"plan_id":o.plan_id,"duration":o.duration,"quantity":o.quantity,"amount_inr":float(o.amount_inr),"status":o.status,"payment_method":o.payment_method,"famgateway_order_id":o.famgateway_order_id,"created_at":o.created_at,"expires_at":o.expires_at,"adminshops_request_key":o.adminshops_request_key,"adminshops_note":o.adminshops_note} if o else None
+        return {"order_id":o.order_id,"user_id":o.user_id,"product_id":o.product_id,"plan_id":o.plan_id,"duration":o.duration,"quantity":o.quantity,"amount_inr":float(o.amount_inr),"status":o.status,"payment_method":o.payment_method,"famgateway_order_id":o.famgateway_order_id,"created_at":o.created_at,"expires_at":o.expires_at,"adminshops_request_key":o.adminshops_request_key,"adminshops_note":o.adminshops_note,"guild_id":o.guild_id,"adminshops_launch_id":o.adminshops_launch_id,"adminshops_launch_state":o.adminshops_launch_state} if o else None
 
 async def set_famgateway_order_id(order_id, famgateway_order_id):
     async with Session() as s:
@@ -557,7 +578,7 @@ async def get_order_by_famgateway_id(famgateway_order_id):
         if not o:return None
         return {"order_id":o.order_id,"user_id":o.user_id,"product_id":o.product_id,"plan_id":o.plan_id,
                 "duration":o.duration,"quantity":o.quantity,"amount_inr":float(o.amount_inr),"status":o.status,
-                "payment_method":o.payment_method,"famgateway_order_id":o.famgateway_order_id,"created_at":o.created_at,"expires_at":o.expires_at}
+                "payment_method":o.payment_method,"famgateway_order_id":o.famgateway_order_id,"created_at":o.created_at,"expires_at":o.expires_at,"guild_id":o.guild_id,"adminshops_launch_id":o.adminshops_launch_id,"adminshops_launch_state":o.adminshops_launch_state,"adminshops_request_key":o.adminshops_request_key,"adminshops_note":o.adminshops_note}
 
 async def expire_order(order_id):
     async with Session() as s:
@@ -565,7 +586,7 @@ async def expire_order(order_id):
             o=await s.scalar(select(Order).where(Order.order_id==order_id).with_for_update())
             if o and o.status=="PENDING":o.status="EXPIRED"
 
-async def pay_wallet(user_id, plan_id, quantity=1, idempotency_token=None):
+async def pay_wallet(user_id, plan_id, quantity=1, idempotency_token=None, guild_id=None):
     if quantity < 1 or quantity > 100:
         raise ValueError("Invalid quantity (maximum 100)")
     order_id="PA-"+secrets.token_hex(8).upper()
@@ -589,14 +610,16 @@ async def pay_wallet(user_id, plan_id, quantity=1, idempotency_token=None):
             pl, product = row
             if product.maintenance:
                 raise ValueError(f"{product.name} is under maintenance")
-            unit_price=float(pl.reseller_price_inr if u.is_reseller else pl.price_inr)
+            if pl.needs_guild_id and (not guild_id or not str(guild_id).isdigit() or int(quantity) != 1):
+                raise ValueError("A valid Guild ID is required; Guild Glory quantity must be 1")
+            unit_price=float(pl.reseller_price_inr if u.is_reseller else (pl.seller_price_inr if u.is_seller else pl.price_inr))
             amount=round(unit_price*quantity,2)
-            if amount <= 0:
+            if not math.isfinite(unit_price) or not math.isfinite(amount) or amount <= 0:
                 raise ValueError("Price is not set for your account type")
             if float(u.wallet_balance or 0)<amount:
                 raise ValueError("Insufficient wallet balance")
             o=Order(order_id=order_id,user_id=user_id,product_id=pl.product_id,plan_id=plan_id,
-                    duration=pl.duration,quantity=quantity,amount_inr=amount,status="PENDING",payment_method="WALLET",
+                    duration=pl.duration,quantity=quantity,amount_inr=amount,status="PENDING",payment_method="WALLET",guild_id=(str(guild_id) if guild_id else None),
                     request_token=str(idempotency_token)[:80] if idempotency_token else None)
             s.add(o)
             u.wallet_balance=float(u.wallet_balance or 0)-amount
@@ -614,6 +637,9 @@ async def pay_wallet(user_id, plan_id, quantity=1, idempotency_token=None):
 
 
 async def _fulfill_locked(s,o):
+    plan=await s.get(ProductPlan,o.plan_id) if o.plan_id else None
+    if plan and plan.needs_guild_id:
+        return None
     keys=(await s.scalars(select(KeyStock).where(KeyStock.plan_id==o.plan_id,KeyStock.status=="AVAILABLE").order_by(KeyStock.id).with_for_update(skip_locked=True).limit(o.quantity))).all()
     if len(keys)<o.quantity:return None
     for k in keys:k.status="SOLD";k.order_id=o.order_id
@@ -1094,11 +1120,10 @@ async def list_orders(user_id):
             Order.user_id==user_id,
             Order.payment_method.notin_(("TOPUP", "FAM_TOPUP")),
             Order.status=="PAID",
-            Order.key_text.is_not(None),
-            Order.key_text!="",
+            or_(Order.key_text!="",Order.guild_id.is_not(None)),
         ).order_by(Order.created_at.desc()).limit(30))
         rows=(await s.execute(stmt)).all()
-        return [{"order_id":o.order_id,"user_id":o.user_id,"product_name":name or "Wallet Balance Top-up","amount_inr":float(o.amount_inr),"status":o.status,"duration":o.duration,"quantity":o.quantity,"key_text":o.key_text,"created_at":o.created_at,"payment_method":o.payment_method} for o,name in rows]
+        return [{"order_id":o.order_id,"user_id":o.user_id,"product_name":name or "Wallet Balance Top-up","amount_inr":float(o.amount_inr),"status":o.status,"duration":o.duration,"quantity":o.quantity,"key_text":o.key_text,"guild_id":o.guild_id,"adminshops_launch_state":o.adminshops_launch_state,"created_at":o.created_at,"payment_method":o.payment_method} for o,name in rows]
 
 async def create_topup_order(user_id, amount, payment_method="FAM_TOPUP"):
     amount = round(float(amount), 2)
@@ -1134,10 +1159,242 @@ async def user_order_stats(user_id):
         spent=float(await s.scalar(select(func.coalesce(func.sum(Order.amount_inr),0)).where(Order.user_id==user_id,Order.status=="PAID",Order.payment_method.notin_(("TOPUP", "FAM_TOPUP")))) or 0)
         return {"orders":count,"spent":spent}
 
+
+async def preview_adminshops_catalog_products(products, game="Free Fire", selected_ids=None):
+    """Read-only preview of API inserts/updates and protected manual conflicts."""
+    selected={str(x) for x in selected_ids} if selected_ids is not None else None
+    grouped={}
+    for item in products or []:
+        if not isinstance(item,dict): continue
+        pid=str(item.get("product_id") or "").strip()
+        name=str(item.get("product_name") or "").strip()
+        duration=str(item.get("duration") or "").strip()
+        if not pid.isdigit() or len(pid)>80 or not name or len(name)>160 or not duration or len(duration)>80: continue
+        if selected is not None and pid not in selected: continue
+        grouped.setdefault(name,[]).append(item)
+    summary={"selected_count":sum(len(v) for v in grouped.values()),"new_products":0,"new_plans":0,"updated_plans":0,
+             "skipped_manual_products":[],"skipped_manual_pids":[],"skipped_duplicate_pids":[],"products":[]}
+    async with Session() as s:
+        for name,items in grouped.items():
+            existing=(await s.scalars(select(Product).where(Product.active==True,Product.game==game,func.lower(func.trim(Product.name))==name.casefold()))).first()
+            if existing and str(existing.listing_source or "MANUAL").upper()!="API":
+                summary["skipped_manual_products"].append(name); continue
+            category=existing.category if existing else _infer_adminshops_category(items[0])
+            product_info={"product_name":name,"category":category,"needs_guild_id":any(bool(x.get("needs_guild_id") or "GLORY" in name.upper()) for x in items),"plans":[]}
+            has_new=False
+            for item in items:
+                pid=str(item.get("product_id")); duration=str(item.get("duration") or "").strip()
+                try:
+                    prices={"normal":float(item.get("default_user_price") or 0),"seller":float(item.get("price") or 0),"reseller":float(item.get("default_reseller_price") or 0)}
+                except (TypeError,ValueError): continue
+                if not all(math.isfinite(v) and 0<=v<=500000 for v in prices.values()): continue
+                plan=(await s.scalars(select(ProductPlan).where(ProductPlan.adminshops_pid==pid))).first()
+                status="NEW"
+                if plan:
+                    owner=await s.get(Product,plan.product_id)
+                    if not owner or str(owner.listing_source or "MANUAL").upper()!="API":
+                        summary["skipped_manual_pids"].append(pid); status="SKIP_MANUAL_PID"
+                    else:
+                        summary["updated_plans"]+=1; status="UPDATE_API_PLAN"
+                else:
+                    if existing:
+                        duplicate=await s.scalar(select(ProductPlan.id).where(ProductPlan.product_id==existing.id,func.lower(func.trim(ProductPlan.duration))==duration.casefold(),ProductPlan.active==True).limit(1))
+                        if duplicate:
+                            summary["skipped_duplicate_pids"].append(pid); status="SKIP_DUPLICATE_DURATION"
+                        else:
+                            summary["new_plans"]+=1; status="NEW_PLAN"
+                    else:
+                        has_new=True; summary["new_plans"]+=1; status="NEW_PLAN"
+                product_info["plans"].append({"product_id":pid,"duration":duration,"normal_price":prices["normal"],"seller_price":prices["seller"],"reseller_price":prices["reseller"],"action":status})
+            if has_new: summary["new_products"]+=1
+            if product_info["plans"]: summary["products"].append(product_info)
+    return summary
+
+async def import_adminshops_catalog_products(products, game="Free Fire", selected_ids=None):
+    """Import API products without touching manual catalogue rows, keys or stock.
+
+    Existing API-owned PIDs refresh their INR role prices and Guild ID flag.
+    Existing manual products/PIDs are skipped; new API plans are appended.
+    """
+    selected={str(x) for x in selected_ids} if selected_ids is not None else None
+    grouped={}
+    for item in products or []:
+        if not isinstance(item,dict): continue
+        pid=str(item.get("product_id") or "").strip()
+        name=str(item.get("product_name") or "").strip()
+        duration=str(item.get("duration") or "").strip()
+        if not pid.isdigit() or len(pid)>80 or not name or len(name)>160 or not duration or len(duration)>80: continue
+        if selected is not None and pid not in selected: continue
+        grouped.setdefault(name,[]).append(item)
+    result={"created_products":0,"created_plans":0,"updated_plans":0,"skipped_products":[],"skipped_pids":[],"products":[]}
+    async with Session() as s:
+        async with s.begin():
+            for name,items in grouped.items():
+                # Exact-name manual products are protected; no rename, overwrite, or merge.
+                existing=(await s.scalars(select(Product).where(Product.active==True,Product.game==game,func.lower(func.trim(Product.name))==name.casefold()).with_for_update())).first()
+                if existing and str(existing.listing_source or "MANUAL").upper()!="API":
+                    result["skipped_products"].append(name); continue
+                created_for_product=0
+                updated_for_product=0
+                for item in items:
+                    pid=str(item.get("product_id"))
+                    duration=str(item.get("duration") or "").strip()
+                    try:
+                        normal=float(item.get("default_user_price") or 0)
+                        seller=float(item.get("price") or 0)
+                        reseller=float(item.get("default_reseller_price") or 0)
+                    except (TypeError,ValueError):
+                        continue
+                    if not all(math.isfinite(x) for x in (normal,seller,reseller)) or min(normal,seller,reseller)<0 or max(normal,seller,reseller)>500000: continue
+
+                    # A matching PID owned by an API product can refresh its API prices.
+                    # A PID on a manual product is never changed.
+                    existing_plan=(await s.scalars(select(ProductPlan).where(ProductPlan.adminshops_pid==pid).with_for_update())).first()
+                    if existing_plan:
+                        owner=await s.get(Product,existing_plan.product_id)
+                        if not owner or str(owner.listing_source or "MANUAL").upper()!="API":
+                            result["skipped_pids"].append(pid); continue
+                        duplicate_duration=await s.scalar(select(ProductPlan.id).where(
+                            ProductPlan.product_id==owner.id,
+                            func.lower(func.trim(ProductPlan.duration))==duration.casefold(),
+                            ProductPlan.id!=existing_plan.id,
+                            ProductPlan.active==True
+                        ).limit(1))
+                        if not duplicate_duration:
+                            existing_plan.duration=duration
+                        existing_plan.price_inr=normal
+                        existing_plan.seller_price_inr=seller
+                        existing_plan.reseller_price_inr=reseller
+                        existing_plan.needs_guild_id=bool(item.get("needs_guild_id") or "GLORY" in name.upper())
+                        updated_for_product+=1; result["updated_plans"]+=1
+                        continue
+
+                    if existing is None:
+                        category=_infer_adminshops_category(item)
+                        await s.execute(text("INSERT INTO product_categories (game,name) VALUES (:game,:name) ON CONFLICT DO NOTHING"),{"game":game,"name":category})
+                        existing=Product(name=name,description="",price_inr=0,active=True,category=category,game=game,maintenance=False,listing_source="API")
+                        s.add(existing); await s.flush(); result["created_products"]+=1
+                    duplicate_duration=await s.scalar(select(ProductPlan.id).where(
+                        ProductPlan.product_id==existing.id,
+                        func.lower(func.trim(ProductPlan.duration))==duration.casefold(),
+                        ProductPlan.active==True
+                    ).limit(1))
+                    if duplicate_duration:
+                        result["skipped_pids"].append(pid); continue
+                    plan=ProductPlan(product_id=existing.id,duration=duration,price_inr=normal,price_usd=0,
+                        reseller_price_inr=reseller,reseller_price_usd=0,seller_price_inr=seller,
+                        active=True,adminshops_pid=pid,needs_guild_id=bool(item.get("needs_guild_id") or "GLORY" in name.upper()))
+                    s.add(plan); result["created_plans"]+=1; created_for_product+=1
+                if existing and (created_for_product or updated_for_product):
+                    result["products"].append({"name":name,"category":existing.category,"plans_added":created_for_product,"plans_updated":updated_for_product,"product_id":existing.id})
+    return result
+
+
+def _infer_adminshops_category(item):
+    name=str(item.get("product_name") or "").upper()
+    if item.get("needs_guild_id") or "GUILD GLORY" in name or "GLORY" in name: return "GUILD GLORY"
+    has_ios=bool(re.search(r"\bIOS\b",name))
+    has_nonroot="NONROOT" in name or "NON-ROOT" in name or "NON ROOT" in name
+    if has_ios and has_nonroot: return "NONROOT+ IOS"
+    if has_nonroot: return "NONROOT"
+    if has_ios: return "IOS"
+    if re.search(r"\bROOT\b",name): return "ROOT"
+    return "GUILD GLORY" if "GUILD" in name else "Other Products"
+
+async def list_pending_glory_orders(limit=100):
+    async with Session() as s:
+        rows=(await s.scalars(select(Order).where(Order.adminshops_launch_id.is_not(None),Order.status=="ADMINSHOPS_PENDING").order_by(Order.created_at.asc()).limit(limit))).all()
+        return [{"order_id":o.order_id,"user_id":o.user_id,"guild_id":o.guild_id,"adminshops_launch_id":o.adminshops_launch_id,"adminshops_launch_state":o.adminshops_launch_state,"amount_inr":float(o.amount_inr),"status":o.status} for o in rows]
+
+async def set_adminshops_launch(order_id, launch_id, state="pending"):
+    async with Session() as s:
+        async with s.begin():
+            o=await s.scalar(select(Order).where(Order.order_id==order_id).with_for_update())
+            if not o or o.status not in ("ADMINSHOPS_PROCESSING","ADMINSHOPS_PENDING"): return False
+            o.adminshops_launch_id=str(launch_id)[:80] if launch_id is not None else None
+            o.adminshops_launch_state=str(state or "pending")[:20].lower()
+            o.adminshops_note=f"Guild Glory launch {o.adminshops_launch_id or 'unknown'}: {o.adminshops_launch_state}"
+            o.status="ADMINSHOPS_PENDING"
+            return True
+
+async def complete_adminshops_glory_order(order_id, state="done"):
+    async with Session() as s:
+        async with s.begin():
+            o=await s.scalar(select(Order).where(Order.order_id==order_id).with_for_update())
+            if not o or o.status=="PAID": return None
+            if o.status not in ("ADMINSHOPS_PENDING","ADMINSHOPS_PROCESSING"): return None
+            o.status="PAID"; o.paid_at=datetime.now(timezone.utc); o.adminshops_launch_state=str(state or "done")[:20]
+            o.adminshops_note="Guild Glory launch completed"
+            return {"order_id":o.order_id,"user_id":o.user_id,"amount_inr":float(o.amount_inr),"guild_id":o.guild_id,"adminshops_launch_id":o.adminshops_launch_id,"duration":o.duration,"product_id":o.product_id}
+
+async def refund_adminshops_glory_failed(order_id, note="Guild Glory launch failed"):
+    async with Session() as s:
+        async with s.begin():
+            o=await s.scalar(select(Order).where(Order.order_id==order_id).with_for_update())
+            if not o: return None
+            if o.status=="REFUNDED": return {"credited":False,"already_refunded":True,"user_id":o.user_id,"amount":float(o.amount_inr)}
+            if o.status not in ("ADMINSHOPS_PENDING","ADMINSHOPS_PROCESSING"): return None
+            u=await s.scalar(select(User).where(User.user_id==o.user_id).with_for_update())
+            if not u: raise ValueError("Customer account not found")
+            ref=f"GLORY_REFUND:{order_id}"
+            existing=await s.scalar(select(WalletTransaction.id).where(WalletTransaction.reference_id==ref))
+            amount=round(float(o.amount_inr),2)
+            if not existing:
+                u.wallet_balance=round(float(u.wallet_balance or 0)+amount,2)
+                s.add(WalletTransaction(user_id=o.user_id,amount=amount,kind="CREDIT",note=f"Guild Glory failed launch refund {order_id}",admin_id=None,reference_id=ref))
+                credited=True
+            else: credited=False
+            o.status="REFUNDED";o.adminshops_launch_state="failed";o.adminshops_note=str(note or "Guild Glory launch failed")[:2000]
+            return {"credited":credited,"already_refunded":not credited,"user_id":o.user_id,"amount":amount}
+
 async def set_reseller(user_id, enabled=True):
     async with Session() as s:
         u=await s.get(User,user_id)
-        if u:u.is_reseller=enabled;await s.commit()
+        if u:
+            u.is_reseller=enabled
+            if enabled: u.is_seller=False
+            await s.commit()
+
+async def set_seller(user_id, enabled=True):
+    async with Session() as s:
+        u=await s.get(User,user_id)
+        if u:
+            u.is_seller=enabled
+            if enabled: u.is_reseller=False
+            await s.commit()
+
+async def upgrade_user_role(user_id, target_role):
+    """Atomically charge configured gross fee, credit cashback, and grant role."""
+    role=str(target_role or "").strip().lower()
+    if role not in {"seller", "reseller"}: raise ValueError("Invalid role")
+    fee_key=f"{role}_registration_fee"
+    cashback_key=f"{role}_cashback_percent"
+    async with Session() as s:
+        async with s.begin():
+            u=await s.scalar(select(User).where(User.user_id==int(user_id)).with_for_update())
+            if not u: raise ValueError("User not found")
+            if role=="seller" and (u.is_seller or u.is_reseller): raise ValueError("Your account already has this role or a higher role")
+            if role=="reseller" and u.is_reseller: raise ValueError("You are already a reseller")
+            fee_value=await s.scalar(select(BotSetting.value).where(BotSetting.key==fee_key))
+            cashback_value=await s.scalar(select(BotSetting.value).where(BotSetting.key==cashback_key))
+            fee=float(fee_value if fee_value is not None else 100)
+            cashback_percent=float(cashback_value if cashback_value is not None else 80)
+            if not math.isfinite(fee) or fee<=0 or fee>500000: raise ValueError("This role upgrade is not configured yet. Please contact admin.")
+            if not math.isfinite(cashback_percent) or not 0<=cashback_percent<=100: raise ValueError("Role upgrade configuration is invalid. Please contact admin.")
+            cashback=round(fee*cashback_percent/100,2)
+            net=round(fee-cashback,2)
+            if float(u.wallet_balance or 0)<fee: raise ValueError(f"Insufficient wallet balance. You need ₹{fee:.2f} to complete this upgrade.")
+            u.wallet_balance=round(float(u.wallet_balance or 0)-fee+cashback,2)
+            if role=="seller": u.is_seller=True
+            else: u.is_reseller=True; u.is_seller=False
+            debit_ref=f"ROLE_UPGRADE_DEBIT:{u.user_id}:{role}"
+            cashback_ref=f"ROLE_UPGRADE_CASHBACK:{u.user_id}:{role}"
+            existing=await s.scalar(select(WalletTransaction.id).where(WalletTransaction.reference_id==debit_ref))
+            if existing: raise ValueError("This role upgrade has already been processed")
+            s.add(WalletTransaction(user_id=u.user_id,amount=fee,kind="DEBIT",note=f"{role.title()} registration fee",admin_id=None,reference_id=debit_ref))
+            if cashback>0:
+                s.add(WalletTransaction(user_id=u.user_id,amount=cashback,kind="CREDIT",note=f"{role.title()} registration cashback",admin_id=None,reference_id=cashback_ref))
+            return {"user_id":u.user_id,"role":role,"fee":fee,"cashback":cashback,"net_fee":net,"balance":float(u.wallet_balance or 0)}
 
 async def credit_wallet(user_id, amount):
     async with Session() as s:
@@ -1161,11 +1418,12 @@ async def dashboard_stats():
         stock=int(await s.scalar(select(func.count(KeyStock.id)).where(KeyStock.status=="AVAILABLE")) or 0)
         sold_stock=int(await s.scalar(select(func.count(KeyStock.id)).where(KeyStock.status=="SOLD")) or 0)
         resellers=int(await s.scalar(select(func.count(User.user_id)).where(User.is_reseller==True)) or 0)
+        sellers=int(await s.scalar(select(func.count(User.user_id)).where(User.is_seller==True)) or 0)
         pending=int(await s.scalar(select(func.count(Order.order_id)).where(Order.status.in_(["PENDING","EXPIRED","PAID_NO_STOCK"]))) or 0)
         india_tz=timezone(timedelta(hours=5, minutes=30)); now=datetime.now(india_tz); today_start=now.replace(hour=0,minute=0,second=0,microsecond=0).astimezone(timezone.utc)
         today_revenue=float(await s.scalar(select(func.coalesce(func.sum(Order.amount_inr),0)).where(Order.status=="PAID", Order.payment_method.notin_(("TOPUP", "FAM_TOPUP")), Order.paid_at >= today_start)) or 0)
         today_orders=int(await s.scalar(select(func.count(Order.order_id)).where(Order.status=="PAID",Order.payment_method.notin_(("TOPUP", "FAM_TOPUP")),Order.paid_at>=today_start)) or 0)
-        return {"users":users,"resellers":resellers,"orders":orders,"paid":paid,"pending":pending,"revenue":revenue,"today_revenue":today_revenue,"today_orders":today_orders,"stock":stock,"sold_stock":sold_stock}
+        return {"users":users,"resellers":resellers,"sellers":sellers,"orders":orders,"paid":paid,"pending":pending,"revenue":revenue,"today_revenue":today_revenue,"today_orders":today_orders,"stock":stock,"sold_stock":sold_stock}
 
 async def search_users(term, limit=15):
     async with Session() as s:
@@ -1176,7 +1434,7 @@ async def search_users(term, limit=15):
             if clean_term.isdigit(): stmt=stmt.where(or_(User.user_id==int(clean_term), User.username.ilike(t), User.full_name.ilike(t)))
             else: stmt=stmt.where(or_(User.username.ilike(t), User.full_name.ilike(t)))
         rows=(await s.scalars(stmt)).all()
-        return [{"user_id":u.user_id,"username":u.username,"full_name":u.full_name,"wallet_balance":float(u.wallet_balance or 0),"is_banned":u.is_banned,"is_reseller":u.is_reseller,"created_at":u.created_at} for u in rows]
+        return [{"user_id":u.user_id,"username":u.username,"full_name":u.full_name,"wallet_balance":float(u.wallet_balance or 0),"is_banned":u.is_banned,"is_reseller":u.is_reseller,"is_seller":u.is_seller,"created_at":u.created_at} for u in rows]
 
 
 async def admin_users_overview():
@@ -1196,7 +1454,7 @@ async def admin_users_page(page=0, page_size=10):
         rows=(await s.scalars(select(User).order_by(User.created_at.desc(),User.user_id.desc()).offset(page*page_size).limit(page_size))).all()
         return [{"user_id":u.user_id,"username":u.username,"full_name":u.full_name,
                  "wallet_balance":float(u.wallet_balance or 0),"is_banned":u.is_banned,
-                 "is_reseller":u.is_reseller,"created_at":u.created_at} for u in rows]
+                 "is_reseller":u.is_reseller,"is_seller":u.is_seller,"created_at":u.created_at} for u in rows]
 
 async def admin_user(user_id):
     async with Session() as s:
@@ -1204,7 +1462,7 @@ async def admin_user(user_id):
         if not u:return None
         count=int(await s.scalar(select(func.count(Order.order_id)).where(Order.user_id==user_id)) or 0)
         spent=float(await s.scalar(select(func.coalesce(func.sum(Order.amount_inr),0)).where(Order.user_id==user_id,Order.status=="PAID")) or 0)
-        return {"user_id":u.user_id,"username":u.username,"full_name":u.full_name,"wallet_balance":float(u.wallet_balance or 0),"is_banned":u.is_banned,"is_reseller":u.is_reseller,"orders":count,"spent":spent,"created_at":u.created_at}
+        return {"user_id":u.user_id,"username":u.username,"full_name":u.full_name,"wallet_balance":float(u.wallet_balance or 0),"is_banned":u.is_banned,"is_reseller":u.is_reseller,"is_seller":u.is_seller,"orders":count,"spent":spent,"created_at":u.created_at}
 
 async def set_banned(user_id, enabled):
     async with Session() as s:
@@ -1416,14 +1674,14 @@ async def admin_all_products():
 async def admin_all_plans(product_id):
     async with Session() as s:
         rows=(await s.scalars(select(ProductPlan).where(ProductPlan.product_id==product_id,ProductPlan.active==True).order_by(ProductPlan.id))).all()
-        return [{"id":p.id,"duration":p.duration,"price_inr":float(p.price_inr),"reseller_price_inr":float(p.reseller_price_inr),"adminshops_pid":p.adminshops_pid,"active":p.active} for p in rows]
+        return [{"id":p.id,"duration":p.duration,"price_inr":float(p.price_inr),"reseller_price_inr":float(p.reseller_price_inr),"seller_price_inr":float(p.seller_price_inr or 0),"needs_guild_id":bool(p.needs_guild_id),"adminshops_pid":p.adminshops_pid,"active":p.active} for p in rows]
 
-async def edit_plan_admin(plan_id, duration=None, price_inr=None, reseller_price_inr=None):
+async def edit_plan_admin(plan_id, duration=None, price_inr=None, reseller_price_inr=None, seller_price_inr=None):
     if duration is not None:
         duration=str(duration).strip()
         if not duration or len(duration)>80: raise ValueError("Invalid plan duration")
-    for value in (price_inr,reseller_price_inr):
-        if value is not None and (float(value)<0 or float(value)>500000): raise ValueError("Invalid plan price")
+    for value in (price_inr,reseller_price_inr,seller_price_inr):
+        if value is not None and (not math.isfinite(float(value)) or float(value)<0 or float(value)>500000): raise ValueError("Invalid plan price")
     async with Session() as s:
         p=await s.get(ProductPlan,plan_id)
         if not p:return False
@@ -1433,6 +1691,7 @@ async def edit_plan_admin(plan_id, duration=None, price_inr=None, reseller_price
             p.duration=duration
         if price_inr is not None:p.price_inr=price_inr
         if reseller_price_inr is not None:p.reseller_price_inr=reseller_price_inr
+        if seller_price_inr is not None:p.seller_price_inr=seller_price_inr
         await s.commit();return True
 
 async def deactivate_plan_admin(plan_id):

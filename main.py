@@ -16,7 +16,7 @@ from db import (init_db, close_db, is_user_banned, get_or_create_user, list_cate
                 create_order, get_order, fulfill_paid_order, credit_wallet_for_no_stock, add_product, add_plan, add_stock, create_topup_order, fulfill_wallet_topup, set_famgateway_order_id, get_order_by_famgateway_id,
                 list_orders, get_user, pay_wallet, expire_order, dashboard_stats, search_users,
                 admin_orders as db_admin_orders, admin_user, admin_users_overview, admin_users_page, set_banned, adjust_wallet, wallet_history, admin_stock_summary,
-                set_reseller, set_reseller_pricing, edit_product, deactivate_product, create_coupon, set_user_phone,
+                set_reseller, set_seller, upgrade_user_role, preview_adminshops_catalog_products, import_adminshops_catalog_products, set_adminshops_launch, complete_adminshops_glory_order, refund_adminshops_glory_failed, list_pending_glory_orders, set_reseller_pricing, edit_product, deactivate_product, create_coupon, set_user_phone,
                 set_bot_setting, get_bot_settings, recent_admin_logs, admin_log, record_refund, refund_history, list_keys, user_order_stats, list_resellers, list_coupons, update_coupon, delete_coupon, set_product_maintenance, find_duplicate_stock_keys, remove_stock_key, delete_category_admin, delete_product_admin,
                 attach_referrer, award_referral_after_purchase, referral_stats, claim_referral_reward, add_referral_stock, health_check, admin_all_products, admin_all_plans, edit_plan_admin, deactivate_plan_admin, add_or_update_customer_plan, update_reseller_price_by_duration, bulk_customer_plan_prices, bulk_reseller_plan_prices, set_plan_adminshops_pid, bulk_set_adminshops_pids, claim_adminshops_generation, mark_adminshops_pending, complete_adminshops_order, refund_adminshops_pending, refund_adminshops_out_of_stock, reopen_adminshops_delivery_failed, list_adminshops_pending_orders, broadcast_user_ids, claim_purchase_broadcast, finish_purchase_broadcast, rename_category_admin, category_products_admin, create_category_admin, add_plans_bulk, payment_reconciliation, search_catalog, list_games, create_game, rename_game, archive_game)
 from famgateway import create_qr as fam_create_qr, verify_payment as fam_verify_payment, close_famgateway_session
@@ -35,6 +35,7 @@ dp=Dispatcher()
 
 class CheckoutState(StatesGroup):
     waiting_phone=State()
+    waiting_guild_id=State()
     custom_quantity=State()
     custom_topup=State()
 
@@ -412,8 +413,9 @@ async def recover_famgateway_orders_on_startup():
 
 SETTING_DEFAULTS = {
     "store_enabled": "ON", "maintenance_mode": "OFF", "purchase_enabled": "ON",
-    "customer_access": "ON", "reseller_access": "ON", "support_username": "@subro98",
-    "welcome_message": "", "min_topup": "10",
+    "customer_access": "ON", "seller_access": "ON", "reseller_access": "ON", "support_username": "@subro98",
+    "welcome_message": "", "min_topup": "10", "seller_registration_fee": "100", "seller_cashback_percent": "80",
+    "reseller_registration_fee": "100", "reseller_cashback_percent": "80",
 }
 
 async def setting_value(key):
@@ -431,8 +433,13 @@ async def render_settings(target):
         [InlineKeyboardButton(text=f"🛠️ Maintenance: {'ON' if val('maintenance_mode').upper()=='ON' else 'OFF'}",callback_data="setting:toggle:maintenance_mode",style="danger" if val('maintenance_mode').upper()=='ON' else "success")],
         [InlineKeyboardButton(text=f"🛒 Purchases: {'ON' if val('purchase_enabled').upper()=='ON' else 'OFF'}",callback_data="setting:toggle:purchase_enabled",style="success" if val('purchase_enabled').upper()=='ON' else "danger")],
         [InlineKeyboardButton(text=f"👤 Customer access: {'ON' if val('customer_access').upper()=='ON' else 'OFF'}",callback_data="setting:toggle:customer_access",style="success" if val('customer_access').upper()=='ON' else "danger")],
+        [InlineKeyboardButton(text=f"🛍 Seller access: {'ON' if val('seller_access').upper()=='ON' else 'OFF'}",callback_data="setting:toggle:seller_access",style="success" if val('seller_access').upper()=='ON' else "danger")],
         [InlineKeyboardButton(text=f"👑 Reseller access: {'ON' if val('reseller_access').upper()=='ON' else 'OFF'}",callback_data="setting:toggle:reseller_access",style="success" if val('reseller_access').upper()=='ON' else "danger")],
-        [InlineKeyboardButton(text=f"🎧 Support: {val('support_username')[:24]}",callback_data="setting:editvalue:support_username",style="primary")],
+        [InlineKeyboardButton(text=f"🛍 Seller registration fee: ₹{val('seller_registration_fee')}",callback_data="setting:editvalue:seller_registration_fee",style="primary")],
+        [InlineKeyboardButton(text=f"🛍 Seller cashback: {val('seller_cashback_percent')}%",callback_data="setting:editvalue:seller_cashback_percent",style="primary")],
+        [InlineKeyboardButton(text=f"👑 Reseller registration fee: ₹{val('reseller_registration_fee')}",callback_data="setting:editvalue:reseller_registration_fee",style="primary")],
+        [InlineKeyboardButton(text=f"👑 Reseller cashback: {val('reseller_cashback_percent')}%",callback_data="setting:editvalue:reseller_cashback_percent",style="primary")],
+        [InlineKeyboardButton(text="🎧 Support: "+val('support_username')[:24],callback_data="setting:editvalue:support_username",style="primary")],
         [InlineKeyboardButton(text="✏️ Welcome message",callback_data="setting:editvalue:welcome_message",style="primary")],
         [InlineKeyboardButton(text=f"💰 Minimum top-up: ₹{val('min_topup')}",callback_data="setting:editvalue:min_topup",style="primary")],
         [InlineKeyboardButton(text="🔄 Refresh",callback_data="adm:settings",style="primary")],
@@ -442,10 +449,11 @@ async def render_settings(target):
 
 async def setting_access_message(user_id):
     user=await get_user(user_id)
-    reseller=bool(user and user.get("is_reseller"))
+    role=_user_role(user)
     if not await setting_enabled("store_enabled"): return "🏪 The store is temporarily closed. Please try again later."
     if await setting_enabled("maintenance_mode"): return "🛠️ The store is under maintenance. Please try again later."
-    if not await setting_enabled("reseller_access" if reseller else "customer_access"):
+    access_key={"user":"customer_access","seller":"seller_access","reseller":"reseller_access"}[role]
+    if not await setting_enabled(access_key):
         return "Access is temporarily disabled for your account type. Please contact support."
     return None
 
@@ -466,7 +474,7 @@ def admin_nav_rows():
     # Sub-pages should show only their contextual Back button, never the full admin menu.
     return []
 
-def main_keyboard(is_reseller=False):
+def main_keyboard(is_reseller=False,is_seller=False):
     rows=[
         [InlineKeyboardButton(text="🛍️ Shop Now",callback_data="shop", style="primary")],
         [InlineKeyboardButton(text="📦 My Orders",callback_data="orders", style="primary"),InlineKeyboardButton(text="👤 Profile",callback_data="profile", style="primary")],
@@ -474,8 +482,10 @@ def main_keyboard(is_reseller=False):
     ]
     if is_reseller:
         rows.append([InlineKeyboardButton(text="🎰 Lucky Spin",callback_data="spin", style="primary"),InlineKeyboardButton(text="⚡ Reseller Dashboard",callback_data="reseller", style="primary")])
+    elif is_seller:
+        rows.append([InlineKeyboardButton(text="🎰 Lucky Spin",callback_data="spin", style="primary"),InlineKeyboardButton(text="💎 Upgrade to Reseller",callback_data="roleupgrade", style="primary")])
     else:
-        rows.append([InlineKeyboardButton(text="🎰 Lucky Spin",callback_data="spin", style="primary")])
+        rows.append([InlineKeyboardButton(text="🎰 Lucky Spin",callback_data="spin", style="primary"),InlineKeyboardButton(text="💎 Upgrade Role",callback_data="roleupgrade", style="primary")])
     rows.extend([
         [InlineKeyboardButton(text="📥 Download Files",callback_data="downloads", style="primary"),InlineKeyboardButton(text="📺 How to Use",callback_data="howto", style="primary")],
         [InlineKeyboardButton(text="🎧 Support",callback_data="support", style="primary")],
@@ -498,12 +508,14 @@ def quantity_keyboard(plan_id, product_id):
         [InlineKeyboardButton(text="✍️ Custom Quantity",callback_data=f"qtycustom:{plan_id}", style="primary")],
         [InlineKeyboardButton(text="🔙 Back",callback_data=f"product:{product_id}", style="primary")]])
 
-def quantity_payment_keyboard(plan_id, quantity, amount, balance, product_id=None):
-    return InlineKeyboardMarkup(inline_keyboard=[
+def quantity_payment_keyboard(plan_id, quantity, amount, balance, product_id=None, allow_bulk=True):
+    rows=[
         [InlineKeyboardButton(text=f"✅ Pay with Wallet (₹{amount:.2f}) · Balance ₹{balance:.2f}",callback_data=f"wallet:{plan_id}:{quantity}", style="primary")],
         [InlineKeyboardButton(text="💳 Pay with Paytm/UPI (INR)",callback_data=f"upi:{plan_id}:{quantity}", style="success")],
         [InlineKeyboardButton(text="📦 Bulk Purchase",callback_data=f"bulk:{plan_id}", style="success")],
-        [InlineKeyboardButton(text="🔙 Back",callback_data=f"product:{product_id or plan_id}", style="primary")]])
+        [InlineKeyboardButton(text="🔙 Back",callback_data=f"product:{product_id or plan_id}", style="primary")]]
+    if not allow_bulk: rows=[row for row in rows if not any("Bulk Purchase" in button.text for button in row)]
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 def topup_amount_keyboard(minimum=10):
     amounts=sorted({float(x) for x in (10,20,50,100) if float(x)>=minimum} | {float(minimum)})[:4]
@@ -542,27 +554,37 @@ def _format_price(value):
         amount=0.0
     return f"₹{amount:.2f}" if amount>0 else "Not Set"
 
-def _role_price(plan, reseller):
-    """Return the price for the viewer's role; zero means not configured."""
-    value = plan.get("reseller_price_inr") if reseller else plan.get("price_inr")
-    try:
-        value = float(value or 0)
-    except (TypeError, ValueError):
-        value = 0.0
-    return value if value > 0 else None
+def _user_role(user):
+    if isinstance(user, dict):
+        if user.get("is_reseller"): return "reseller"
+        if user.get("is_seller"): return "seller"
+    elif user is True:
+        return "reseller"  # backward compatibility for old callers
+    return "user"
+
+def _role_price(plan, user_or_reseller):
+    """Return the configured INR price for the user's current role."""
+    role=_user_role(user_or_reseller)
+    key={"reseller":"reseller_price_inr","seller":"seller_price_inr","user":"price_inr"}[role]
+    try: value=float(plan.get(key) or 0)
+    except (TypeError,ValueError): value=0.0
+    return value if value>0 else None
+
+def _all_role_prices(plan):
+    return (f"👤 User: {_format_price(plan.get('price_inr'))}  |  "
+            f"🛍 Seller: {_format_price(plan.get('seller_price_inr'))}  |  "
+            f"👑 Reseller: {_format_price(plan.get('reseller_price_inr'))}")
 
 def price_details(p,user):
-    reseller=bool(user and user['is_reseller'])
-    value=_role_price(p,reseller)
-    price_label="👑 Reseller Price" if reseller else "🏷️ Price"
+    value=_role_price(p,user)
+    label={"user":"User","seller":"Seller","reseller":"Reseller"}[_user_role(user)]
     price_text=f"₹{value:.2f}" if value is not None else "Not Set"
-    return "\n".join([f"🎮 <b>{html.escape(p['product_name'])} — {html.escape(p['duration'])}</b>","━━━━━━━━━━━━━━━━━━","⚡ <b>PLAN DETAILS:</b>",f"🔹 {html.escape(p['duration'])}",f"{price_label}: {price_text}","━━━━━━━━━━━━━━━━━━","🎯 Select your plan below:"])
+    return "\n".join([f"🎮 <b>{html.escape(p['product_name'])} — {html.escape(p['duration'])}</b>","━━━━━━━━━━━━━━━━━━","⚡ <b>PLAN DETAILS:</b>",f"🔹 {html.escape(p['duration'])}",f"Your {label} Price: {price_text}",_all_role_prices(p),"━━━━━━━━━━━━━━━━━━","🎯 Select your plan below:"])
 
 def plan_keyboard(product,user=None):
-    reseller=bool(user and user["is_reseller"])
     rows=[]
     for plan in product['plans']:
-        value=_role_price(plan,reseller)
+        value=_role_price(plan,user)
         label=f"🔑 [{plan['duration']}] » {f'₹{value:.2f}' if value is not None else 'Not Set'}"
         rows.append([InlineKeyboardButton(text=label,callback_data=f"plan:{plan['id']}", style="primary")])
     rows.append([InlineKeyboardButton(text="🔙 Back to Shop",callback_data="shop", style="primary")])
@@ -653,7 +675,7 @@ async def start(message:Message,state:FSMContext):
         await message.answer(verification_text,reply_markup=kb)
         return
     await state.clear()
-    await message.answer(store_welcome(message.from_user.first_name, await setting_value("welcome_message")),reply_markup=main_keyboard(bool(user and user.get("is_reseller"))))
+    await message.answer(store_welcome(message.from_user.first_name, await setting_value("welcome_message")),reply_markup=main_keyboard(bool(user and user.get("is_reseller")),bool(user and user.get("is_seller"))))
 
 @dp.message(ContactState.waiting_contact,F.contact)
 async def save_start_contact(message:Message,state:FSMContext):
@@ -676,7 +698,7 @@ async def save_start_contact(message:Message,state:FSMContext):
     await state.clear()
     await message.answer("🛡️ <b>Identity Confirmed Successfully!</b>\n\n✅ Your phone number has been verified.\n🔒 Your account is now protected.\n⚡ You can now shop and receive instant key delivery.",reply_markup=ReplyKeyboardRemove())
     user=await get_user(message.from_user.id)
-    await message.answer(store_welcome(message.from_user.first_name, await setting_value("welcome_message")),reply_markup=main_keyboard(bool(user and user.get("is_reseller"))))
+    await message.answer(store_welcome(message.from_user.first_name, await setting_value("welcome_message")),reply_markup=main_keyboard(bool(user and user.get("is_reseller")),bool(user and user.get("is_seller"))))
 
 @dp.callback_query(F.data.in_({"shop","store"}))
 async def shop(call:CallbackQuery):
@@ -746,13 +768,13 @@ async def feed_product_view(call:CallbackQuery):
         await callback_answer(call)
         return
     user=await get_user(call.from_user.id)
-    reseller=bool(user and user['is_reseller'])
+    role=_user_role(user)
     lines=[f"🏪 <b>PANEL ARMY</b>",f"🎮 <b>{html.escape(p['name'])}</b>","━━━━━━━━━━━━━━━━━━","⚡ <b>AVAILABLE PLANS:</b>"]
     for pl in p['plans']:
-        own_price=_role_price(pl,reseller)
+        own_price=_role_price(pl,user)
         price_text=f"₹{own_price:.2f}" if own_price is not None else "Not Set"
-        lines.extend([f"\n┌ 🔹 {html.escape(pl['duration'])}","│ 📊 Status: ✅ Online"])
-        lines.append(("└ 👑 Reseller: " if reseller else "└ 🏷️ Price: ")+price_text)
+        lines.extend([f"\n┌ 🔹 {html.escape(pl['duration'])}","│ 📊 Status: ✅ Online",f"│ Your price: {price_text}",f"│ {_all_role_prices(pl)}"])
+        lines.append("└ Choose plan below")
     lines.extend(["━━━━━━━━━━━━━━━━━━","🎯 Select your plan below:"])
     await call.message.answer("\n".join(lines),reply_markup=plan_keyboard(p,user))
     await callback_answer(call)
@@ -768,15 +790,14 @@ async def product_view(call:CallbackQuery):
     if p.get("maintenance"):
         await call.message.edit_text(f"🛠️ <b>{html.escape(p['name'])} is under maintenance.</b>\nPlease check back later.",reply_markup=home_keyboard()); return
     user=await get_user(call.from_user.id)
-    reseller=bool(user and user['is_reseller'])
     visible_plans=p['plans']
     lines=[f"🏪 <b>PANEL ARMY</b>",f"🎮 <b>{html.escape(p['name'])}</b>","━━━━━━━━━━━━━━━━━━","⚡ <b>AVAILABLE PLANS:</b>"]
     for pl in visible_plans:
-        own_price=_role_price(pl,reseller)
+        own_price=_role_price(pl,user)
         price_text=f"₹{own_price:.2f}" if own_price is not None else "Not Set"
         status="✅ Online"
-        lines.extend([f"\n┌ 🔹 {html.escape(pl['duration'])}",f"│ 📊 Status: {status}"])
-        lines.append(("└ 👑 Reseller: " if reseller else "└ 🏷️ Price: ")+price_text)
+        lines.extend([f"\n┌ 🔹 {html.escape(pl['duration'])}",f"│ 📊 Status: {status}",f"│ Your price: {price_text}",f"│ {_all_role_prices(pl)}"])
+        lines.append("└ Choose plan below")
     lines.extend(["━━━━━━━━━━━━━━━━━━","🎯 Select your plan below:"])
     await call.message.edit_text("\n".join(lines),reply_markup=plan_keyboard(p,user));await callback_answer(call, )
 
@@ -784,7 +805,7 @@ async def product_view(call:CallbackQuery):
 async def outstock(call:CallbackQuery):await callback_answer(call, "Please reopen the shop and select this plan again.",show_alert=True)
 
 @dp.callback_query(F.data.startswith("plan:"))
-async def plan_view(call:CallbackQuery):
+async def plan_view(call:CallbackQuery,state:FSMContext):
     blocked=await setting_access_message(call.from_user.id)
     if blocked: await callback_answer(call,blocked,show_alert=True); return
     if not await setting_enabled("purchase_enabled"): await callback_answer(call,"Purchases are temporarily disabled.",show_alert=True); return
@@ -792,15 +813,64 @@ async def plan_view(call:CallbackQuery):
     if not p:await callback_answer(call, "This plan is unavailable.",show_alert=True);return
     if p.get("maintenance"):
         await call.message.edit_text(f"🛠️ <b>{html.escape(p['product_name'])} is under maintenance.</b>\nPlease check back later.",reply_markup=home_keyboard()); return
-    u=await get_user(call.from_user.id);reseller=bool(u and u['is_reseller'])
-    own_price=_role_price(p,reseller)
+    u=await get_user(call.from_user.id)
+    own_price=_role_price(p,u)
     if own_price is None:
         await callback_answer(call, "Price is Not Set for your account type.", show_alert=True); return
     amount=round(own_price,2)
     status="✅ Online"
-    label="👑 Reseller" if reseller else "🏷️ Price"
-    plan_card=(f"┌ 🔹 {html.escape(p['duration'])}\n│ 📊 Status: {status}\n└ {label}: ₹{own_price:.2f}")
-    await call.message.edit_text(f"🎮 <b>{html.escape(p['product_name'])}</b>\n━━━━━━━━━━━━━━━━━━\n{plan_card}\n\n📦 Quantity: <b>1 key</b>\n💰 Your total: <b>₹{amount:.2f}</b>\n👛 Wallet: ₹{(u['wallet_balance'] if u else 0):.2f}\n\nChoose a payment method:",reply_markup=quantity_payment_keyboard(plan_id,1,amount,u['wallet_balance'] if u else 0,p['product_id']));await callback_answer(call, )
+    role_label={"user":"User","seller":"Seller","reseller":"Reseller"}[_user_role(u)]
+    plan_card=(f"┌ 🔹 {html.escape(p['duration'])}\n│ 📊 Status: {status}\n└ Your {role_label} price: ₹{own_price:.2f}\n{_all_role_prices(p)}")
+    if p.get("needs_guild_id"):
+        await state.clear()
+        await state.set_state(CheckoutState.waiting_guild_id)
+        await state.update_data(guild_plan_id=plan_id,guild_quantity=1)
+        await call.message.edit_text(f"🎮 <b>{html.escape(p['product_name'])}</b>\n━━━━━━━━━━━━━━━━━━\n{plan_card}\n\n🏰 <b>Enter your Guild ID</b>\nSend your numeric Guild ID in the next message. We will validate it before showing payment options.",reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="✖ Cancel",callback_data="guild:cancel",style="danger")]]))
+        await callback_answer(call); return
+    await state.clear()
+    await call.message.edit_text(f"🎮 <b>{html.escape(p['product_name'])}</b>\n━━━━━━━━━━━━━━━━━━\n{plan_card}\n\n📦 Quantity: <b>1 key</b>\n💰 Your total: <b>₹{amount:.2f}</b>\n👛 Wallet: ₹{(u['wallet_balance'] if u else 0):.2f}\n\nChoose a payment method:",reply_markup=quantity_payment_keyboard(plan_id,1,amount,u['wallet_balance'] if u else 0,p['product_id']));await callback_answer(call)
+
+@dp.message(CheckoutState.waiting_guild_id,F.text)
+async def receive_guild_id(message:Message,state:FSMContext):
+    raw=(message.text or "").strip()
+    if raw.lower() in {"/cancel","cancel"}:
+        await state.clear(); await message.answer("Guild Glory purchase cancelled.",reply_markup=home_keyboard()); return
+    if not raw.isdigit() or not (1 <= len(raw) <= 30):
+        await message.answer("❌ Please send a valid numeric Guild ID. Try again or send /cancel."); return
+    data=await state.get_data(); plan_id=int(data.get("guild_plan_id") or 0)
+    plan=await get_plan(plan_id)
+    if not plan or not plan.get("needs_guild_id"):
+        await state.clear(); await message.answer("This plan is no longer available. Please reopen the shop."); return
+    token=os.getenv("ADMINSHOPS_API_TOKEN","").strip()
+    if not token:
+        await message.answer("❌ Guild verification is temporarily unavailable. Please contact support."); return
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as session:
+            async with session.get("https://adminshops.com/api/v1/glory",headers={"Authorization":f"Bearer {token}","Accept":"application/json"},params={"guild_id":raw}) as response:
+                payload=await response.json(content_type=None)
+                if response.status>=400 or not isinstance(payload,dict) or payload.get("ok") is not True:
+                    await message.answer("❌ We couldn't verify that Guild ID. Please check it and try again."); return
+                info=payload.get("data") if isinstance(payload.get("data"),dict) else {}
+                if info.get("valid") is not True:
+                    await message.answer("❌ This Guild ID could not be verified. Please check it and send the correct ID, or /cancel."); return
+    except Exception:
+        log.exception("Guild ID validation failed")
+        await message.answer("❌ Guild validation is temporarily unavailable. Please try again shortly."); return
+    user=await get_user(message.from_user.id); amount=_role_price(plan,user)
+    if amount is None:
+        await state.clear(); await message.answer("Price is not configured for your account type. Please contact support."); return
+    await state.update_data(guild_id=raw)
+    await state.set_state(None)
+    await message.answer(
+        f"🏰 <b>Guild ID verified</b>\n\n🎮 {html.escape(plan['product_name'])} — {html.escape(plan['duration'])}\n"
+        f"🆔 Guild ID: <code>{html.escape(raw)}</code>\n💰 Total: <b>₹{amount:.2f}</b>\n"
+        f"👛 Wallet: ₹{float((user or {}).get('wallet_balance') or 0):.2f}\n\nChoose payment method:",
+        reply_markup=quantity_payment_keyboard(plan_id,1,amount,float((user or {}).get('wallet_balance') or 0),plan['product_id'],allow_bulk=False)
+    )
+
+@dp.callback_query(F.data=="guild:cancel")
+async def cancel_guild_checkout(call:CallbackQuery,state:FSMContext):
+    await state.clear(); await call.message.edit_text("Guild Glory purchase cancelled.",reply_markup=home_keyboard()); await callback_answer(call)
 
 @dp.callback_query(F.data.startswith("bulk:"))
 async def bulk_purchase_menu(call:CallbackQuery):
@@ -811,6 +881,8 @@ async def bulk_purchase_menu(call:CallbackQuery):
         await callback_answer(call, "This plan is unavailable.",show_alert=True);return
     if p.get("maintenance"):
         await callback_answer(call, f"{p['product_name']} is under maintenance.",show_alert=True); return
+    if p.get("needs_guild_id"):
+        await callback_answer(call,"Guild Glory purchases are limited to one launch per order.",show_alert=True); return
     await call.message.edit_text(f"🎮 <b>{html.escape(p['product_name'])} — {html.escape(p['duration'])}</b>\n\n📦 Select bulk purchase quantity:",reply_markup=quantity_keyboard(plan_id,p['product_id']))
     await callback_answer(call, )
 
@@ -819,7 +891,8 @@ async def quantity_pick(call:CallbackQuery):
     _,pid_s,qty_s=call.data.split(":");plan_id=int(pid_s);quantity=int(qty_s);p=await get_plan(plan_id)
     if not p or quantity<1 or quantity>100:await callback_answer(call, "Please choose a quantity from 1 to 100.",show_alert=True);return
     if p.get("maintenance"): await callback_answer(call, f"{p['product_name']} is under maintenance.",show_alert=True); return
-    u=await get_user(call.from_user.id);reseller=bool(u and u['is_reseller']);unit=_role_price(p,reseller)
+    if p.get("needs_guild_id"): await callback_answer(call,"Guild Glory quantity is fixed at one launch. Select its plan to enter your Guild ID.",show_alert=True); return
+    u=await get_user(call.from_user.id);unit=_role_price(p,u)
     if unit is None: await callback_answer(call, "Price is Not Set for your account type.", show_alert=True); return
     amount=round(unit*quantity,2)
     await call.message.edit_text(f"🎮 <b>{html.escape(p['product_name'])} — {html.escape(p['duration'])}</b>\n━━━━━━━━━━━━━━━━━━\n📦 Quantity: <b>{quantity}</b>\n💰 Total: ₹{amount:.2f}\n👛 Wallet: ₹{(u['wallet_balance'] if u else 0):.2f}\n\nChoose payment method:",reply_markup=quantity_payment_keyboard(plan_id,quantity,amount,u['wallet_balance'] if u else 0,p['product_id']));await callback_answer(call, )
@@ -837,7 +910,9 @@ async def quantity_custom_received(message:Message,state:FSMContext):
         await message.answer("Please choose a valid quantity between 1 and 100.");return
     if p.get("maintenance"):
         await message.answer(f"🛠️ {html.escape(p['product_name'])} is under maintenance. Please check back later."); return
-    u=await get_user(message.from_user.id);unit=_role_price(p,bool(u and u['is_reseller']))
+    if p.get("needs_guild_id"):
+        await message.answer("Guild Glory orders are limited to one launch. Select the plan again to enter your Guild ID."); return
+    u=await get_user(message.from_user.id);unit=_role_price(p,u)
     if unit is None: await message.answer('Price is Not Set for your account type.'); return
     amount=round(unit*quantity,2)
     await message.answer(f"🎮 <b>{html.escape(p['product_name'])} — {html.escape(p['duration'])}</b>\n📦 Quantity: <b>{quantity}</b>\n💰 Total: ₹{amount:.2f}\n👛 Wallet: ₹{(u['wallet_balance'] if u else 0):.2f}\n\nChoose payment method:",reply_markup=quantity_payment_keyboard(plan_id,quantity,amount,u['wallet_balance'] if u else 0,p['product_id']))
@@ -852,11 +927,13 @@ def no_stock_refund_message(amount):
     return text, InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="📞 Contact Admin",url="https://t.me/subro98")]])
 
 def pending_order_message(order):
+    is_glory=bool(order.get("guild_id"))
+    delivery_text="You will receive a launch status update once processing is complete." if is_glory else "You will receive your key once the order is completed."
     text=("⏳ <b>Order Processing</b>\n\n"
           "Your payment has been received successfully, but your order is still being processed.\n\n"
           f"Order ID: <code>{html.escape(str(order['order_id']))}</code>\n"
           "Status: <b>Pending — Awaiting confirmation</b>\n\n"
-          "Please contact our Admin if you need any assistance. You will receive your key once the order is completed.")
+          "Please contact our Admin if you need any assistance. "+delivery_text)
     kb=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="📞 Contact Admin",url="https://t.me/subro98")]])
     return text,kb
 
@@ -937,6 +1014,17 @@ async def adminshops_generate_for_order(order):
         await notify_adminshops_pending(latest, "API token missing")
         return True
     payload={"product_id":int(pid),"quantity":int(order.get("quantity") or 1),"idempotency_key":request_key}
+    if plan and plan.get("needs_guild_id"):
+        guild_id=str(order.get("guild_id") or "").strip()
+        if not guild_id or not guild_id.isdigit():
+            note="Guild ID is missing or invalid; the order requires admin review."
+            await mark_adminshops_pending(order["order_id"],request_key,note)
+            latest=await get_order(order["order_id"]); text,kb=pending_order_message(latest)
+            await bot.send_message(order["user_id"],"⏳ Your Guild Glory order needs a quick review. Our team will update you shortly.",reply_markup=kb)
+            await notify_adminshops_pending(latest,note)
+            return True
+        payload["guild_id"]=guild_id
+        payload["quantity"]=1
     try:
         timeout=aiohttp.ClientTimeout(total=25)
         async with aiohttp.ClientSession(timeout=timeout) as session:
@@ -1000,29 +1088,38 @@ async def adminshops_generate_for_order(order):
     launch=result_data.get("launch") if isinstance(result_data.get("launch"),dict) else data.get("launch")
     if data.get("ok") is True and isinstance(launch,dict):
         launch_id=launch.get("id")
-        guild_id=str(launch.get("guild_id") or "").strip()
-        launch_state=str(launch.get("state") or "pending")
-        detail=(f"AdminShops accepted generation as a Glory launch. "
-                f"Launch ID: {launch_id or 'unknown'}; state: {launch_state}; "
-                f"guild_id: {guild_id or 'not returned'}. No license keys were returned.")
-        # Read-only status lookup. Never issue another /generate request here.
-        if guild_id:
-            try:
-                async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as session:
-                    async with session.get("https://adminshops.com/api/v1/glory",
-                        headers={"Authorization":f"Bearer {token}","Accept":"application/json"},
-                        params={"guild_id":guild_id}) as glory_response:
-                        try: glory_data=await glory_response.json(content_type=None)
-                        except Exception: glory_data={}
-                if isinstance(glory_data,dict) and glory_data.get("ok") is True:
-                    glory_launch=glory_data.get("data") if isinstance(glory_data.get("data"),dict) else {}
-                    detail += f" Glory check: valid={glory_launch.get('valid', 'unknown')}; {str(glory_launch.get('message') or '')[:300]}"
-            except Exception as exc:
-                detail += f" Glory status lookup unavailable ({type(exc).__name__}); check manually."
-        await mark_adminshops_pending(order["order_id"],request_key,detail)
-        latest=await get_order(order["order_id"]); text,kb=pending_order_message(latest)
-        await bot.send_message(order["user_id"],text,reply_markup=kb)
-        await notify_adminshops_pending(latest,detail)
+        launch_state=str(launch.get("state") or "pending").lower()
+        if not launch_id:
+            note="Launch accepted but no launch reference was returned; admin reconciliation required."
+            await mark_adminshops_pending(order["order_id"],request_key,note)
+            latest=await get_order(order["order_id"])
+            await bot.send_message(order["user_id"],"⏳ Your Guild Glory order is being reviewed. We will notify you when it is updated.")
+            await notify_adminshops_pending(latest,note)
+            return True
+        await set_adminshops_launch(order["order_id"],launch_id,launch_state)
+        latest=await get_order(order["order_id"])
+        if launch_state in ("pending","running"):
+            await bot.send_message(order["user_id"],
+                f"🏰 <b>Guild Glory Order Accepted</b>\n\n"
+                f"🆔 Order: <code>{html.escape(order['order_id'])}</code>\n"
+                f"🏰 Guild ID: <code>{html.escape(str(order.get('guild_id') or ''))}</code>\n"
+                f"📌 Status: <b>{html.escape(launch_state.title())}</b>\n\n"
+                "Your launch is being processed. We will send another message when it is completed.")
+            await send_admin_notification(
+                "🏰 <b>GUILD GLORY LAUNCH STARTED</b>\n"
+                f"Order: <code>{html.escape(order['order_id'])}</code>\n"
+                f"User: <code>{order['user_id']}</code>\nGuild ID: <code>{html.escape(str(order.get('guild_id') or ''))}</code>\n"
+                f"Launch ID: <code>{html.escape(str(launch_id))}</code>\nState: <b>{html.escape(launch_state)}</b>",
+                f"glory:{order['order_id']}:started")
+            asyncio.create_task(monitor_glory_launch(order["order_id"]))
+        elif launch_state=="done":
+            await finish_glory_launch(order["order_id"],{"id":launch_id,"state":"done","refunded":False})
+        elif launch_state=="failed" and bool(launch.get("refunded")):
+            await finish_glory_launch(order["order_id"],{"id":launch_id,"state":"failed","refunded":True})
+        else:
+            await bot.send_message(order["user_id"],"⏳ Your Guild Glory order needs a quick review. Our team will update you shortly.")
+            await notify_adminshops_pending(latest,f"Guild Glory launch {launch_id} reported an unconfirmed terminal state: {launch_state}")
+            asyncio.create_task(monitor_glory_launch(order["order_id"]))
         return True
 
     err=data.get("error")
@@ -1034,6 +1131,67 @@ async def adminshops_generate_for_order(order):
     latest=await get_order(order["order_id"]); text,kb=pending_order_message(latest)
     await bot.send_message(order["user_id"],text,reply_markup=kb); await notify_adminshops_pending(latest,note)
     return True
+
+async def finish_glory_launch(order_id, launch):
+    state=str((launch or {}).get("state") or "").lower()
+    if state=="done":
+        completed=await complete_adminshops_glory_order(order_id,"done")
+        if completed:
+            try:
+                await bot.send_message(completed["user_id"],
+                    f"✅ <b>Guild Glory Completed!</b>\n\nOrder ID: <code>{html.escape(order_id)}</code>\n"
+                    f"🏰 Guild ID: <code>{html.escape(str(completed.get('guild_id') or ''))}</code>\n"
+                    "Your launch has been completed successfully. Thank you for choosing Panel Army!")
+            except Exception: log.exception("Guild Glory completion notification failed for %s",order_id)
+            await notify_payment_success(completed,"Wallet" if (await get_order(order_id)).get("payment_method")=="WALLET" else "FamGateway UPI")
+            await notify_referral_reward(completed["user_id"])
+        return True
+    if state=="failed" and bool((launch or {}).get("refunded")):
+        refund=await refund_adminshops_glory_failed(order_id,"Guild Glory launch failed; supplier confirmed automatic refund.")
+        if refund and refund.get("credited"):
+            try:
+                await bot.send_message(refund["user_id"],
+                    f"⚠️ <b>Guild Glory Order Failed</b>\n\nOrder ID: <code>{html.escape(order_id)}</code>\n"
+                    f"₹{refund['amount']:.2f} has been credited to your Panel Army wallet.")
+            except Exception: log.exception("Guild Glory refund notification failed for %s",order_id)
+            await notify_api_product_failure({"order_id":order_id,"user_id":refund["user_id"],"amount_inr":refund["amount"],"status":"REFUNDED"},"Guild Glory launch failed; refund confirmed and credited to customer wallet.","Guild Glory Failed — Wallet Credited")
+        return True
+    return False
+
+async def monitor_glory_launch(order_id):
+    token=os.getenv("ADMINSHOPS_API_TOKEN","").strip()
+    if not token: return
+    for _ in range(120):
+        order=await get_order(order_id)
+        if not order or order.get("status") in ("PAID","REFUNDED"): return
+        launch_id=order.get("adminshops_launch_id")
+        if not launch_id: return
+        try:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as session:
+                async with session.get("https://adminshops.com/api/v1/glory",headers={"Authorization":f"Bearer {token}","Accept":"application/json"},params={"id":str(launch_id)}) as response:
+                    payload=await response.json(content_type=None)
+                    if response.status>=400 or not isinstance(payload,dict) or payload.get("ok") is not True:
+                        await asyncio.sleep(15); continue
+            data=payload.get("data") if isinstance(payload.get("data"),dict) else payload
+            launch=data.get("launch") if isinstance(data.get("launch"),dict) else data
+            state=str(launch.get("state") or "").lower()
+            if state in ("pending","running"):
+                await set_adminshops_launch(order_id,launch_id,state)
+            elif state=="done":
+                await finish_glory_launch(order_id,launch)
+                return
+            elif state=="failed":
+                if bool(launch.get("refunded")):
+                    await finish_glory_launch(order_id,launch)
+                else:
+                    await notify_adminshops_pending(order,"Guild Glory launch is marked failed but refund confirmation is not present; wallet credit is paused for reconciliation.")
+                return
+        except Exception:
+            log.exception("Guild Glory launch status check failed for order %s",order_id)
+        await asyncio.sleep(15)
+    order=await get_order(order_id)
+    if order and order.get("status")=="ADMINSHOPS_PENDING":
+        await notify_adminshops_pending(order,"Guild Glory launch is still pending after 30 minutes; please reconcile manually.")
 
 async def notify_adminshops_pending(order,note):
     if not order:return
@@ -1051,7 +1209,7 @@ async def notify_referral_reward(referred_user_id):
 _wallet_purchase_locks = {}
 
 @dp.callback_query(F.data.startswith("wallet:"))
-async def wallet_pay(call:CallbackQuery):
+async def wallet_pay(call:CallbackQuery,state:FSMContext):
     blocked=await setting_access_message(call.from_user.id)
     if blocked or not await setting_enabled("purchase_enabled"): await callback_answer(call,blocked or "Purchases are temporarily disabled.",show_alert=True); return
     parts=call.data.split(":");plan_id=int(parts[1]);quantity=int(parts[2]) if len(parts)>2 else 1
@@ -1062,7 +1220,14 @@ async def wallet_pay(call:CallbackQuery):
     await lock.acquire()
     try:
         await callback_answer(call, "Processing wallet purchase…")
-        result=await pay_wallet(call.from_user.id,plan_id,quantity,idempotency_token=str(call.id))
+        checkout_data=await state.get_data()
+        guild_id=checkout_data.get("guild_id")
+        selected_plan=await get_plan(plan_id)
+        if selected_plan and selected_plan.get("needs_guild_id") and not guild_id:
+            await call.message.answer("Please select the Guild Glory plan again and verify your Guild ID first.")
+            return
+        result=await pay_wallet(call.from_user.id,plan_id,quantity,idempotency_token=str(call.id),guild_id=guild_id)
+        await state.clear()
         if result.get("duplicate"):
             await call.message.answer("ℹ️ This wallet purchase request was already processed. No additional amount was charged.")
             return
@@ -1109,24 +1274,31 @@ async def upi_begin(call:CallbackQuery,state:FSMContext):
     user=await get_user(call.from_user.id)
     if not user or not user.get("phone"):
         await progress.edit_text("Please restart the bot and share your phone number first.");return
-    is_reseller=bool(user and user['is_reseller'])
-    unit=_role_price(p,is_reseller)
+    checkout_data=await state.get_data()
+    guild_id=checkout_data.get("guild_id")
+    if p.get("needs_guild_id") and (not guild_id or quantity != 1):
+        await progress.edit_text("Please select this Guild Glory plan again and verify your Guild ID first.");return
+    unit=_role_price(p,user)
     if unit is None:
         await progress.edit_text('❌ Price is Not Set for your account type.')
         return
     amount=round(unit*quantity,2)
-    order=await create_order(call.from_user.id,plan_id,amount,quantity,"FAM")
+    order=await create_order(call.from_user.id,plan_id,amount,quantity,"FAM",guild_id=guild_id)
+    await state.clear()
     try:
         note=f"Panel Army {order['order_id']} · {p['product_name']} {p['duration']}"
         payment=await fam_create_qr(amount,call.from_user.full_name or f"user{call.from_user.id}",user['phone'],note)
         await set_famgateway_order_id(order['order_id'],payment['order_id'])
         await notify_new_purchase_pending({**order, "amount_inr": amount}, p, call.from_user.id)
+        glory_order=bool(p.get("needs_guild_id"))
+        quantity_label="1 Guild Glory launch" if glory_order else f"{quantity} key(s)"
+        delivery_label="Your launch status will be sent here after payment confirmation." if glory_order else "Your key will be delivered here after payment confirmation."
         caption=(f"💸 <b>PAYMENT FOR {html.escape(p['product_name'])} ({html.escape(p['duration'])})</b>\n"
-                 f"📦 Quantity: {quantity} key(s)\n"
+                 f"📦 Quantity: {quantity_label}\n"
                  f"💰 Total Amount: <b>₹{payment['amount']:.2f}</b>\n"
                  f"🆔 Ref ID: <code>{order['order_id']}</code>\n\n"
                  "📲 Scan this UPI QR with Paytm, PhonePe, or any UPI app.\n"
-                 "⚡ Payment is verified automatically; your key will be delivered here after confirmation.\n"
+                 f"⚡ Payment is verified automatically. {delivery_label}\n"
                  "⏰ This order will expire in 5 minutes.")
         try: await progress.delete()
         except Exception: pass
@@ -1170,15 +1342,84 @@ async def orders_cb(call:CallbackQuery):
         for o in rows[:10]:
             key=html.escape(o.get('key_text') or "")
             dt=o['paid_at'].strftime("%Y-%m-%d %H:%M:%S") if o.get('paid_at') else (o['created_at'].strftime("%Y-%m-%d %H:%M:%S") if o.get('created_at') else "—")
-            chunks.append(f"🎮 <b>{html.escape(o['product_name'])}</b>\n   ⏳ {html.escape(o['duration'])}\n   🔑 <code>{key}</code>\n   💰 ₹{o['amount_inr']:.2f} │ 📅 {dt}\n   📌 Status: {html.escape(o['status'])}\n━━━━━━━━━━━━━━━━━━━━━━")
+            delivery=(f"🏰 Guild ID: <code>{html.escape(str(o.get('guild_id')))}</code>\n   🚀 Launch: {html.escape(str(o.get('adminshops_launch_state') or 'done').title())}" if o.get('guild_id') else f"🔑 <code>{key}</code>")
+            chunks.append(f"🎮 <b>{html.escape(o['product_name'])}</b>\n   ⏳ {html.escape(o['duration'])}\n   {delivery}\n   💰 ₹{o['amount_inr']:.2f} │ 📅 {dt}\n   📌 Status: {html.escape(o['status'])}\n━━━━━━━━━━━━━━━━━━━━━━")
         msg="\n".join(chunks)
     await call.message.edit_text(msg,reply_markup=home_keyboard());await callback_answer(call, )
+
+@dp.callback_query(F.data=="roleupgrade")
+async def role_upgrade_menu(call:CallbackQuery):
+    user=await get_user(call.from_user.id)
+    role=_user_role(user)
+    values=await get_bot_settings()
+    seller_fee=float(values.get("seller_registration_fee",SETTING_DEFAULTS["seller_registration_fee"]) or 0)
+    seller_pct=float(values.get("seller_cashback_percent",SETTING_DEFAULTS["seller_cashback_percent"]) or 0)
+    reseller_fee=float(values.get("reseller_registration_fee",SETTING_DEFAULTS["reseller_registration_fee"]) or 0)
+    reseller_pct=float(values.get("reseller_cashback_percent",SETTING_DEFAULTS["reseller_cashback_percent"]) or 0)
+    balance=float((user or {}).get("wallet_balance") or 0)
+    rows=[]
+    if role=="user" and seller_fee>0:
+        rows.append([InlineKeyboardButton(text=f"🛍 Upgrade to Seller · ₹{seller_fee:.2f}",callback_data="roleupgrade:confirm:seller",style="success")])
+    if role in ("user","seller") and reseller_fee>0:
+        rows.append([InlineKeyboardButton(text=f"👑 Upgrade to Reseller · ₹{reseller_fee:.2f}",callback_data="roleupgrade:confirm:reseller",style="success")])
+    rows.append([InlineKeyboardButton(text="🔙 Dashboard",callback_data="home",style="primary")])
+    current={"user":"Normal User","seller":"Seller","reseller":"Reseller"}[role]
+    msg=(f"💎 <b>ACCOUNT ROLE UPGRADE</b>\n\nCurrent role: <b>{current}</b>\nWallet: <b>₹{balance:.2f}</b>\n\n"
+         f"🛍 <b>Seller</b> — Fee ₹{seller_fee:.2f}; cashback {seller_pct:.2f}%; net charge ₹{seller_fee*(1-seller_pct/100):.2f}\n"
+         f"👑 <b>Reseller</b> — Fee ₹{reseller_fee:.2f}; cashback {reseller_pct:.2f}%; net charge ₹{reseller_fee*(1-reseller_pct/100):.2f}\n\n"
+         "The full registration fee is temporarily debited from your wallet and the configured cashback is credited immediately after successful upgrade.")
+    await call.message.edit_text(msg,reply_markup=InlineKeyboardMarkup(inline_keyboard=rows)); await callback_answer(call)
+
+@dp.callback_query(F.data.startswith("roleupgrade:confirm:"))
+async def role_upgrade_confirm(call:CallbackQuery):
+    role=call.data.rsplit(":",1)[1]
+    if role not in {"seller","reseller"}:
+        await callback_answer(call,"Invalid role",show_alert=True); return
+    user=await get_user(call.from_user.id); current=_user_role(user)
+    if (role=="seller" and current!="user") or (role=="reseller" and current=="reseller"):
+        await callback_answer(call,"This upgrade is not available for your current role.",show_alert=True); return
+    values=await get_bot_settings()
+    fee=float(values.get(f"{role}_registration_fee",SETTING_DEFAULTS[f"{role}_registration_fee"]))
+    percent=float(values.get(f"{role}_cashback_percent",SETTING_DEFAULTS[f"{role}_cashback_percent"]))
+    cashback=round(fee*percent/100,2); net=round(fee-cashback,2)
+    balance=float((user or {}).get("wallet_balance") or 0)
+    label="Seller" if role=="seller" else "Reseller"
+    rows=[]
+    if fee>0 and balance>=fee:
+        rows.append([InlineKeyboardButton(text=f"✅ Confirm {label} Upgrade",callback_data=f"roleupgrade:buy:{role}",style="success")])
+    rows.append([InlineKeyboardButton(text="↩ Back",callback_data="roleupgrade",style="primary")])
+    warning="" if balance>=fee else f"\n\n⚠️ Your wallet needs ₹{fee-balance:.2f} more before this upgrade."
+    await call.message.edit_text(
+        f"⚠️ <b>Confirm {label} Upgrade</b>\n\n"
+        f"Registration fee: ₹{fee:.2f}\nWallet cashback ({percent:.2f}%): +₹{cashback:.2f}\n"
+        f"Final fee: ₹{net:.2f}\nCurrent wallet: ₹{balance:.2f}\n\n"
+        "The full registration fee will be debited and the cashback credited in the same transaction.\n"
+        "Your role changes only after the transaction succeeds."+warning,
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+    await callback_answer(call)
+
+@dp.callback_query(F.data.startswith("roleupgrade:buy:"))
+async def role_upgrade_buy(call:CallbackQuery):
+    role=call.data.rsplit(":",1)[1]
+    try:
+        result=await upgrade_user_role(call.from_user.id,role)
+    except ValueError as exc:
+        await callback_answer(call,str(exc),show_alert=True); return
+    await admin_log(call.from_user.id,"ROLE_UPGRADE",f"role={role}; fee={result['fee']}; cashback={result['cashback']}; net={result['net_fee']}")
+    label="Seller" if role=="seller" else "Reseller"
+    upgraded_user=await get_user(call.from_user.id)
+    await call.message.edit_text(
+        f"🎉 <b>ROLE UPGRADE SUCCESSFUL!</b>\n\nNew role: <b>{label}</b>\n"
+        f"Registration fee: ₹{result['fee']:.2f}\nWallet cashback: +₹{result['cashback']:.2f}\n"
+        f"Net fee: ₹{result['net_fee']:.2f}\nNew wallet balance: ₹{result['balance']:.2f}\n\n"
+        "Your upgraded pricing access is now active.",reply_markup=main_keyboard(bool(upgraded_user and upgraded_user.get("is_reseller")),bool(upgraded_user and upgraded_user.get("is_seller"))))
+    await callback_answer(call,"Role upgraded successfully",show_alert=True)
 
 @dp.callback_query(F.data=="profile")
 async def profile(call:CallbackQuery):
     u=await get_user(call.from_user.id);stats=await user_order_stats(call.from_user.id)
     spent=stats['spent'];orders_count=stats['orders'];balance=u['wallet_balance'] if u else 0;refstats=await referral_stats(call.from_user.id);joined=u['created_at'].strftime("%Y-%m-%d %H:%M:%S") if u and u.get('created_at') else "—"
-    role="👑 Reseller" if u and u['is_reseller'] else "🧑‍💼 Customer"
+    role="👑 Reseller" if u and u['is_reseller'] else ("🛍 Seller" if u and u.get('is_seller') else "🧑‍💼 Customer")
     msg=("👤 ━━ YOUR PROFILE ━━ 👤\n\n" f"🆔 User ID: <code>{call.from_user.id}</code>\n📛 Name: {html.escape(call.from_user.full_name or 'Customer')}\n👑 Account: {role}\n\n💰 ━ Balance ━\n   💳 Current: ₹{balance:.2f}\n\n📊 ━ Statistics ━\n   📦 Orders: {orders_count}\n   💸 Spent: ₹{spent:.2f}\n   👥 Referrals: {refstats['total']}\n\n📅 Joined: {joined}")
     await call.message.edit_text(msg,reply_markup=home_keyboard());await callback_answer(call, )
 
@@ -1298,7 +1539,7 @@ async def menu_stub(call:CallbackQuery):
 
 @dp.callback_query(F.data=="home")
 async def home(call:CallbackQuery):
-    u=await get_user(call.from_user.id);await call.message.edit_text(store_welcome(u.get('full_name') if u else call.from_user.first_name, await setting_value("welcome_message")),reply_markup=main_keyboard(bool(u and u.get("is_reseller"))));await callback_answer(call, )
+    u=await get_user(call.from_user.id);await call.message.edit_text(store_welcome(u.get('full_name') if u else call.from_user.first_name, await setting_value("welcome_message")),reply_markup=main_keyboard(bool(u and u.get("is_reseller")),bool(u and u.get("is_seller"))));await callback_answer(call, )
 
 @dp.message(Command("admin"))
 async def admin_help(message:Message):
@@ -1346,7 +1587,7 @@ async def admin_menu(call:CallbackQuery,state:FSMContext):
         await call.message.edit_text(f"🆔 <b>{html.escape(product['name'])}</b>\n\nPID-configured plans: <b>{len(pid_plans)}</b>\nSelect a plan to view/edit its prices and PID.",reply_markup=InlineKeyboardMarkup(inline_keyboard=rows));await callback_answer(call);return
     elif section=="dashboard":
         d=await dashboard_stats()
-        msg=("📊 <b>Dashboard</b>\n\n" f"👥 Customers & users: {d['users']}\n👑 Resellers: {d['resellers']}\n📦 Orders: {d['orders']}\n✅ Paid orders: {d['paid']}\n⏳ Pending / review: {d['pending']}\n💰 Lifetime revenue: ₹{d['revenue']:.2f}\n📅 Today: ₹{d['today_revenue']:.2f} ({d['today_orders']} sales)\n🔑 Available keys: {d['stock']}\n📤 Sold keys: {d['sold_stock']}")
+        msg=("📊 <b>Dashboard</b>\n\n" f"👥 Customers & users: {d['users']}\n🛍 Sellers: {d.get('sellers',0)}\n👑 Resellers: {d['resellers']}\n📦 Orders: {d['orders']}\n✅ Paid orders: {d['paid']}\n⏳ Pending / review: {d['pending']}\n💰 Lifetime revenue: ₹{d['revenue']:.2f}\n📅 Today: ₹{d['today_revenue']:.2f} ({d['today_orders']} sales)\n🔑 Available keys: {d['stock']}\n📤 Sold keys: {d['sold_stock']}")
     elif section=="users":
         kb=InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text="🔎 Search User",callback_data="admusers:search",style="primary")],
@@ -1473,7 +1714,7 @@ async def show_admin_users_page(message_or_call,page=0):
         for i,u in enumerate(rows,start):
             name=html.escape((u["full_name"] or "User")[:55])
             username=("@"+html.escape(u["username"])) if u["username"] else "No username"
-            role="Reseller" if u["is_reseller"] else "Customer"
+            role="Reseller" if u["is_reseller"] else ("Seller" if u.get("is_seller") else "Customer")
             status="BANNED" if u["is_banned"] else "Active"
             entries.append(f"<b>{i}. {name}</b> · {role} · {status}\n{username} · <code>{u['user_id']}</code> · Wallet ₹{u['wallet_balance']:.2f}")
         body="\n\n".join(entries)
@@ -1481,7 +1722,7 @@ async def show_admin_users_page(message_or_call,page=0):
          f"👤 Total registered users: <b>{overview['total_users']}</b>\n"
          f"💰 Total paid product spend: <b>₹{overview['total_spent']:.2f}</b>\n"
          f"📄 Page: <b>{page+1}/{total_pages}</b>\n━━━━━━━━━━━━━━━━━━━━\n\n{body}\n\nTap a user below to view full details.")
-    buttons=[[InlineKeyboardButton(text=f"{('👑' if u['is_reseller'] else '👤')} {str(u['full_name'] or u['user_id'])[:24]} · {u['user_id']}",callback_data=f"admuser:{u['user_id']}",style="primary")] for u in rows]
+    buttons=[[InlineKeyboardButton(text=f"{('👑' if u['is_reseller'] else '🛍' if u.get('is_seller') else '👤')} {str(u['full_name'] or u['user_id'])[:24]} · {u['user_id']}",callback_data=f"admuser:{u['user_id']}",style="primary")] for u in rows]
     nav=[]
     if page>0: nav.append(InlineKeyboardButton(text="⬅ Previous",callback_data=f"admusers:all:{page-1}"))
     if page+1<total_pages: nav.append(InlineKeyboardButton(text="Next ➡",callback_data=f"admusers:all:{page+1}"))
@@ -1528,9 +1769,11 @@ async def admin_user_profile(call:CallbackQuery):
         [InlineKeyboardButton(text="➕ Add Balance",callback_data=f"admwallet:credit:{uid}",style="success"),
          InlineKeyboardButton(text="➖ Deduct Balance",callback_data=f"admwallet:debit:{uid}",style="danger")],
         [InlineKeyboardButton(text=f"🚫 {action} user",callback_data=f"admban:{uid}:{0 if u['is_banned'] else 1}", style="primary")],
+        [InlineKeyboardButton(text=f"🛍 Toggle seller",callback_data=f"admseller:{uid}:{0 if u.get('is_seller') else 1}", style="primary")],
         [InlineKeyboardButton(text="👑 Toggle reseller",callback_data=f"admres:{uid}:{0 if u['is_reseller'] else 1}", style="primary")]
     ])
-    msg=(f"👤 <b>{html.escape(u['full_name'] or 'User')}</b>\nID: <code>{uid}</code>\nUsername: @{html.escape(u['username'] or '—')}\nWallet: ₹{u['wallet_balance']:.2f}\nReseller: {u['is_reseller']}\nBanned: {u['is_banned']}\nOrders: {u['orders']}\nPaid spend: ₹{u['spent']:.2f}\nJoined: {u['created_at']:%Y-%m-%d}")
+    role_label="Reseller" if u['is_reseller'] else ("Seller" if u.get('is_seller') else "Customer")
+    msg=(f"👤 <b>{html.escape(u['full_name'] or 'User')}</b>\nID: <code>{uid}</code>\nUsername: @{html.escape(u['username'] or '—')}\nWallet: ₹{u['wallet_balance']:.2f}\nRole: {role_label}\nBanned: {u['is_banned']}\nOrders: {u['orders']}\nPaid spend: ₹{u['spent']:.2f}\nJoined: {u['created_at']:%Y-%m-%d}")
     await call.message.answer(msg,reply_markup=kb);await callback_answer(call, )
 
 @dp.callback_query(F.data.startswith("admwallet:"))
@@ -1571,6 +1814,16 @@ async def reseller_add_button(call:CallbackQuery,state:FSMContext):
     if not is_admin(call.from_user.id): await callback_answer(call,"Admin only",show_alert=True); return
     await state.set_state(AdminState.admin_input); await state.update_data(admin_action="reseller")
     await call.message.answer("Send the Telegram user ID to grant reseller access."); await callback_answer(call)
+
+@dp.callback_query(F.data.startswith("admseller:"))
+async def admin_toggle_seller(call:CallbackQuery):
+    if not is_admin(call.from_user.id): await callback_answer(call,"Admin only",show_alert=True); return
+    try: _,uid_s,enabled_s=call.data.split(":",2); uid=int(uid_s); enabled=bool(int(enabled_s))
+    except ValueError: await callback_answer(call,"Invalid user",show_alert=True); return
+    await set_seller(uid,enabled)
+    await admin_log(call.from_user.id,"SELLER_TOGGLE",f"{uid}={enabled}")
+    await callback_answer(call,"Seller role updated",show_alert=True)
+    await call.message.answer("Seller access enabled." if enabled else "Seller access disabled.",reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="👤 Refresh user",callback_data=f"admuser:{uid}")]]))
 
 @dp.callback_query(F.data.startswith("admres:"))
 async def admin_res_toggle(call:CallbackQuery):
@@ -1938,8 +2191,10 @@ async def ac_plan_detail(call:CallbackQuery):
             await call.message.answer("⚠️ Plan not found. Please reopen Products & Plans.")
             return
         reseller_display = f"₹{pl['reseller_price_inr']:.2f}" if float(pl['reseller_price_inr'] or 0) > 0 else "Not Set"
+        seller_display = f"₹{pl['seller_price_inr']:.2f}" if float(pl.get('seller_price_inr') or 0) > 0 else "Not Set"
         kb=InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text="✏️ Edit customer price",callback_data=f"ac:planeditcustomer:{pid}",style="primary")],
+            [InlineKeyboardButton(text="🛍 Edit seller price",callback_data=f"ac:planeditseller:{pid}",style="primary")],
             [InlineKeyboardButton(text="👑 Edit reseller price",callback_data=f"ac:planeditreseller:{pid}",style="primary")],
             [InlineKeyboardButton(text="🔑 Add keys to this plan",callback_data=f"stk:plan:{pid}",style="primary")],
             [InlineKeyboardButton(text="🆔 Set AdminShops PID",callback_data=f"ac:plansetpid:{pid}",style="primary")],
@@ -1948,8 +2203,10 @@ async def ac_plan_detail(call:CallbackQuery):
         ] + admin_nav_rows())
         detail=(f"🗓️ <b>{html.escape(pl['duration'])}</b>\n"
                 f"Customer: {_format_price(pl['price_inr'])}\n"
+                f"Seller: {seller_display}\n"
                 f"Reseller: {reseller_display}\n"
                 f"Available keys: {pl['stock']}\n"
+                f"Guild ID required: {'Yes' if pl.get('needs_guild_id') else 'No'}\n"
                 f"AdminShops PID: {html.escape(str(pl.get('adminshops_pid') or 'Not Set'))}")
         await call.message.answer(detail, reply_markup=kb)
     except Exception:
@@ -1971,6 +2228,15 @@ async def ac_plan_edit_customer(call:CallbackQuery,state:FSMContext):
     if not is_admin(call.from_user.id): await callback_answer(call, "Admin only", show_alert=True); return
     pid=int(call.data.rsplit(":",1)[1]); await state.set_state(AdminState.admin_input); await state.update_data(admin_action="plan_edit_customer",plan_id=pid)
     await call.message.answer("Send the new <b>customer price</b> in INR only. This will not change reseller price. Price must be greater than ₹0; use the separate role price controls.")
+    await callback_answer(call)
+
+@dp.callback_query(F.data.startswith("ac:planeditseller:"))
+async def ac_plan_edit_seller(call:CallbackQuery,state:FSMContext):
+    if not is_admin(call.from_user.id): await callback_answer(call,"Admin only",show_alert=True); return
+    pid=int(call.data.rsplit(":",1)[1]); pl=await get_plan(pid)
+    if not pl: await callback_answer(call,"Plan not found",show_alert=True); return
+    await state.set_state(AdminState.admin_input); await state.update_data(admin_action="plan_seller_price",plan_id=pid)
+    await call.message.answer(f"Send the Seller INR price for <b>{html.escape(pl['product_name'])} — {html.escape(pl['duration'])}</b>. Send 0 to mark Not Set.")
     await callback_answer(call)
 
 @dp.callback_query(F.data.startswith("ac:planeditreseller:"))
@@ -2043,7 +2309,7 @@ async def coupon_delete(call:CallbackQuery):
 async def setting_toggle(call:CallbackQuery):
     if not is_admin(call.from_user.id): await callback_answer(call,"Admin only",show_alert=True); return
     key=call.data.split(":",2)[2]
-    if key not in {"store_enabled","maintenance_mode","purchase_enabled","customer_access","reseller_access"}:
+    if key not in {"store_enabled","maintenance_mode","purchase_enabled","customer_access","seller_access","reseller_access"}:
         await callback_answer(call,"Unknown setting",show_alert=True); return
     current=await setting_enabled(key); value="OFF" if current else "ON"
     await set_bot_setting(key,value); await admin_log(call.from_user.id,"SETTING_TOGGLE",f"{key}={value}")
@@ -2053,10 +2319,10 @@ async def setting_toggle(call:CallbackQuery):
 async def setting_edit_value(call:CallbackQuery,state:FSMContext):
     if not is_admin(call.from_user.id): await callback_answer(call,"Admin only",show_alert=True); return
     key=call.data.split(":",2)[2]
-    if key not in {"support_username","welcome_message","min_topup"}:
+    if key not in {"support_username","welcome_message","min_topup","seller_registration_fee","seller_cashback_percent","reseller_registration_fee","reseller_cashback_percent"}:
         await callback_answer(call,"Unknown setting",show_alert=True); return
     await state.set_state(AdminState.admin_input); await state.update_data(admin_action="setting_value",setting_key=key)
-    prompts={"support_username":"Send the support Telegram username (example: @PanelArmySupport).","welcome_message":"Send the new welcome message. Send /clear to use the default welcome message.","min_topup":"Send the minimum wallet top-up amount in INR (for example: 50)."}
+    prompts={"support_username":"Send the support Telegram username (example: @PanelArmySupport).","welcome_message":"Send the new welcome message. Send /clear to use the default welcome message.","min_topup":"Send the minimum wallet top-up amount in INR (for example: 50).","seller_registration_fee":"Send Seller registration fee in INR (example: 100). Set 0 to disable upgrades.","seller_cashback_percent":"Send Seller cashback percentage from 0 to 100 (example: 80).","reseller_registration_fee":"Send Reseller registration fee in INR (example: 100). Set 0 to disable upgrades.","reseller_cashback_percent":"Send Reseller cashback percentage from 0 to 100 (example: 80)."}
     await call.message.answer(prompts[key]+"\nUse /cancel to stop."); await callback_answer(call)
 
 @dp.callback_query(F.data.in_({"bc:all","bc:customers","bc:resellers"}))
@@ -2220,6 +2486,12 @@ async def admin_button_input(message:Message,state:FSMContext):
             pid=int(data["plan_id"]);duration,price,reseller=[x.strip() for x in raw.split("|")]
             ok=await edit_plan_admin(pid,duration,float(price),float(reseller))
             await message.answer("✅ Plan updated." if ok else "Plan not found.",reply_markup=admin_keyboard())
+        elif action=="plan_seller_price":
+            plan_id=int(data["plan_id"]); price=float(raw)
+            if not math.isfinite(price) or price<0 or price>500000: raise ValueError("Seller price must be between 0 and 500000 INR.")
+            ok=await edit_plan_admin(plan_id,seller_price_inr=price)
+            if ok: await admin_log(message.from_user.id,"SELLER_PRICE",f"plan={plan_id}, INR={price}")
+            await message.answer("✅ Seller price updated." if ok else "Plan not found.",reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🔙 Open Plan",callback_data=f"ac:plan:{plan_id}")]]))
         elif action=="adminshops_manual_key":
             order_id=str(data.get("adminshops_order_id") or "")
             completed=await complete_adminshops_order(order_id,raw,message.from_user.id)
@@ -2274,14 +2546,20 @@ async def admin_button_input(message:Message,state:FSMContext):
             await message.answer("✅ Coupon updated." if ok else "Coupon not found.",reply_markup=admin_keyboard())
         elif action=="setting_value":
             key=data.get("setting_key")
-            if key not in {"support_username","welcome_message","min_topup"} or len(raw)>1000:raise ValueError("Invalid setting value.")
+            allowed={"support_username","welcome_message","min_topup","seller_registration_fee","seller_cashback_percent","reseller_registration_fee","reseller_cashback_percent"}
+            if key not in allowed or len(raw)>1000: raise ValueError("Invalid setting value.")
             value="" if key=="welcome_message" and raw.lower()=="/clear" else raw
             if key=="support_username" and (not value.startswith("@") or len(value)>33 or not value[1:].replace("_", "").isalnum()): raise ValueError("Use a valid @username.")
-            if key=="min_topup":
+            if key in {"min_topup","seller_registration_fee","reseller_registration_fee"}:
                 amount=float(value)
-                if amount<1 or amount>50000: raise ValueError("Minimum top-up must be between ₹1 and ₹50,000.")
-                value=f"{amount:g}"
-            await set_bot_setting(key,value);await admin_log(message.from_user.id,"SETTING_UPDATE",key)
+                minimum=1 if key=="min_topup" else 0
+                if not math.isfinite(amount) or amount<minimum or amount>500000: raise ValueError("Enter a valid INR amount.")
+                value=f"{amount:.2f}"
+            if key in {"seller_cashback_percent","reseller_cashback_percent"}:
+                amount=float(value)
+                if not math.isfinite(amount) or not 0<=amount<=100: raise ValueError("Cashback percentage must be between 0 and 100.")
+                value=f"{amount:.2f}"
+            await set_bot_setting(key,value);await admin_log(message.from_user.id,"SETTING_UPDATE",f"{key}={value}")
             await message.answer("✅ Setting updated.",reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⚙️ Back to Settings",callback_data="adm:settings",style="primary")]]))
         await state.clear()
     except (ValueError,TypeError) as exc:
@@ -2935,6 +3213,16 @@ async def admin_reseller_price(message:Message):
     if ok:await admin_log(message.from_user.id,"RESELLER_PRICE",f"plan={pid_s}, INR={inr_s}")
     await message.answer("Reseller pricing updated." if ok else "Usage: /resellerprice PLAN_ID|INR")
 
+@dp.message(Command("sellerprice"))
+async def admin_seller_price(message:Message):
+    if not is_admin(message.from_user.id): return
+    try:
+        plan_id_s,price_s=message.text.partition(" ")[2].split("|",1)
+        ok=await edit_plan_admin(int(plan_id_s),seller_price_inr=float(price_s))
+    except (ValueError,TypeError): ok=False
+    if ok: await admin_log(message.from_user.id,"SELLER_PRICE",f"plan={plan_id_s}, INR={price_s}")
+    await message.answer("Seller pricing updated." if ok else "Usage: /sellerprice PLAN_ID|INR")
+
 @dp.message(Command("unreseller"))
 async def admin_unreseller(message:Message):
     if not is_admin(message.from_user.id):return
@@ -3036,8 +3324,84 @@ async def run_webhook_server():
             return web.Response(status=500,text="Webhook processing error")
         return web.Response(text="OK")
 
+    async def central_auth(request):
+        expected=os.getenv("CENTRAL_MANAGER_API_KEY","").strip()
+        supplied=request.headers.get("Authorization","")
+        token=supplied[7:].strip() if supplied.lower().startswith("bearer ") else request.headers.get("x-central-manager-key","").strip()
+        return bool(expected and token and hmac.compare_digest(expected,token))
+
+    async def central_capabilities(request):
+        if not await central_auth(request): return web.json_response({"ok":False,"error":"unauthorized"},status=401)
+        me=await bot.get_me()
+        return web.json_response({"ok":True,"data":{"name":"Panel Army","username":me.username,"bot_id":me.id,"catalog_mode":"game_category_product_plan","games":await list_games(),"categories":[{"game":g,"name":c["name"]} for g in await list_games() for c in await list_categories(game=g)]}})
+
+    async def central_catalog(request):
+        if not await central_auth(request): return web.json_response({"ok":False,"error":"unauthorized"},status=401)
+        token=os.getenv("ADMINSHOPS_API_TOKEN","").strip()
+        if not token: return web.json_response({"ok":False,"error":"catalog_unavailable"},status=503)
+        params={}
+        if request.query.get("include") == "glory": params["include"]="glory"
+        try:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30)) as session:
+                async with session.get("https://adminshops.com/api/v1/catalog",headers={"Authorization":f"Bearer {token}","Accept":"application/json"},params=params) as response:
+                    payload=await response.json(content_type=None)
+                    if response.status>=400 or not isinstance(payload,dict) or payload.get("ok") is not True:
+                        return web.json_response({"ok":False,"error":"catalog_fetch_failed"},status=502)
+                    return web.json_response(payload)
+        except Exception:
+            log.exception("Central Manager catalog fetch failed")
+            return web.json_response({"ok":False,"error":"catalog_fetch_failed"},status=502)
+
+    async def central_preview(request):
+        if not await central_auth(request): return web.json_response({"ok":False,"error":"unauthorized"},status=401)
+        try: body=await request.json(); selected=body.get("selected_product_ids")
+        except Exception: return web.json_response({"ok":False,"error":"invalid_json"},status=400)
+        token=os.getenv("ADMINSHOPS_API_TOKEN","").strip()
+        if not token: return web.json_response({"ok":False,"error":"catalog_unavailable"},status=503)
+        params={"include":"glory"} if body.get("include_glory",True) else {}
+        try:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30)) as session:
+                async with session.get("https://adminshops.com/api/v1/catalog",headers={"Authorization":f"Bearer {token}","Accept":"application/json"},params=params) as response:
+                    payload=await response.json(content_type=None)
+            if response.status>=400 or not isinstance(payload,dict) or payload.get("ok") is not True:
+                return web.json_response({"ok":False,"error":"catalog_fetch_failed"},status=502)
+            products=((payload.get("data") or {}).get("products") or [])
+            preview=await preview_adminshops_catalog_products(products,game=str(body.get("game") or "Free Fire").strip()[:80] or "Free Fire",selected_ids=selected if isinstance(selected,list) else None)
+            return web.json_response({"ok":True,"data":preview})
+        except Exception:
+            log.exception("Central Manager preview failed")
+            return web.json_response({"ok":False,"error":"preview_failed"},status=502)
+
+    async def central_apply(request):
+        if not await central_auth(request): return web.json_response({"ok":False,"error":"unauthorized"},status=401)
+        try: body=await request.json(); selected=body.get("selected_product_ids")
+        except Exception: return web.json_response({"ok":False,"error":"invalid_json"},status=400)
+        token=os.getenv("ADMINSHOPS_API_TOKEN","").strip()
+        if not token: return web.json_response({"ok":False,"error":"catalog_unavailable"},status=503)
+        game=str(body.get("game") or "Free Fire").strip()[:80]
+        if not game: return web.json_response({"ok":False,"error":"invalid_game"},status=400)
+        if game not in await list_games():
+            if not await create_game(game): return web.json_response({"ok":False,"error":"invalid_game"},status=400)
+        params={"include":"glory"} if body.get("include_glory",True) else {}
+        try:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30)) as session:
+                async with session.get("https://adminshops.com/api/v1/catalog",headers={"Authorization":f"Bearer {token}","Accept":"application/json"},params=params) as response:
+                    payload=await response.json(content_type=None)
+                    if response.status>=400 or not isinstance(payload,dict) or payload.get("ok") is not True:
+                        return web.json_response({"ok":False,"error":"catalog_fetch_failed"},status=502)
+            products=((payload.get("data") or {}).get("products") or [])
+            result=await import_adminshops_catalog_products(products,game=game,selected_ids=selected if isinstance(selected,list) else None)
+            return web.json_response({"ok":True,"data":result})
+        except Exception:
+            log.exception("Central Manager listing apply failed")
+            return web.json_response({"ok":False,"error":"listing_apply_failed"},status=500)
+
     app=web.Application(client_max_size=1024*1024)
     app.router.add_get("/health",health)
+    app.router.add_get("/central-manager/capabilities",central_capabilities)
+    app.router.add_get("/central-manager/catalog",central_catalog)
+    app.router.add_post("/central-manager/listing/preview",central_preview)
+    app.router.add_post("/central-manager/listing/apply",central_apply)
     app.router.add_post("/famgateway/webhook",famgateway_webhook)
     runner=web.AppRunner(app);await runner.setup();port=int(os.getenv("PORT","8080"));site=web.TCPSite(runner,"0.0.0.0",port);await site.start()
     log.info("Webhook listening on port %s",port)
@@ -3063,6 +3427,8 @@ async def main():
     await bot.set_my_commands([BotCommand(command="start",description="Open Shop Menu")])
     runner=await run_webhook_server()
     recovery_task=asyncio.create_task(recover_famgateway_orders_on_startup())
+    for pending_glory in await list_pending_glory_orders():
+        asyncio.create_task(monitor_glory_launch(pending_glory["order_id"]))
     try:await dp.start_polling(bot)
     finally:
         recovery_task.cancel()
