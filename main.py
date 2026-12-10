@@ -16,9 +16,9 @@ from db import (init_db, close_db, is_user_banned, get_or_create_user, list_cate
                 create_order, get_order, fulfill_paid_order, credit_wallet_for_no_stock, add_product, add_plan, add_stock, create_topup_order, fulfill_wallet_topup, set_famgateway_order_id, get_order_by_famgateway_id,
                 list_orders, get_user, pay_wallet, expire_order, dashboard_stats, search_users,
                 admin_orders as db_admin_orders, admin_user, admin_users_overview, admin_users_page, set_banned, adjust_wallet, wallet_history, admin_stock_summary,
-                set_reseller, set_seller, upgrade_user_role, preview_adminshops_catalog_products, import_adminshops_catalog_products, set_adminshops_launch, complete_adminshops_glory_order, refund_adminshops_glory_failed, list_pending_glory_orders, set_reseller_pricing, edit_product, deactivate_product, create_coupon, set_user_phone,
+                set_reseller, set_seller, upgrade_user_role, set_key_status, preview_adminshops_catalog_products, import_adminshops_catalog_products, set_adminshops_launch, complete_adminshops_glory_order, refund_adminshops_glory_failed, list_pending_glory_orders, set_reseller_pricing, edit_product, deactivate_product, create_coupon, set_user_phone,
                 set_bot_setting, get_bot_settings, recent_admin_logs, admin_log, record_refund, refund_history, list_keys, user_order_stats, list_resellers, list_coupons, update_coupon, delete_coupon, set_product_maintenance, find_duplicate_stock_keys, remove_stock_key, delete_category_admin, delete_product_admin,
-                attach_referrer, award_referral_after_purchase, referral_stats, claim_referral_reward, add_referral_stock, health_check, admin_all_products, admin_all_plans, edit_plan_admin, deactivate_plan_admin, add_or_update_customer_plan, update_reseller_price_by_duration, bulk_customer_plan_prices, bulk_reseller_plan_prices, set_plan_adminshops_pid, bulk_set_adminshops_pids, claim_adminshops_generation, mark_adminshops_pending, complete_adminshops_order, refund_adminshops_pending, refund_adminshops_out_of_stock, reopen_adminshops_delivery_failed, list_adminshops_pending_orders, broadcast_user_ids, claim_purchase_broadcast, finish_purchase_broadcast, rename_category_admin, category_products_admin, create_category_admin, add_plans_bulk, payment_reconciliation, search_catalog, list_games, create_game, rename_game, archive_game)
+                attach_referrer, award_referral_after_purchase, referral_stats, claim_referral_reward, add_referral_stock, health_check, admin_all_products, admin_all_plans, edit_plan_admin, deactivate_plan_admin, add_or_update_customer_plan, update_reseller_price_by_duration, bulk_customer_plan_prices, bulk_reseller_plan_prices, set_plan_adminshops_pid, bulk_set_adminshops_pids, claim_adminshops_generation, mark_adminshops_pending, complete_adminshops_order, refund_adminshops_pending, refund_adminshops_out_of_stock, reopen_adminshops_delivery_failed, list_adminshops_pending_orders, broadcast_user_ids, claim_purchase_broadcast, finish_purchase_broadcast, rename_category_admin, category_products_admin, create_category_admin, add_plans_bulk, payment_reconciliation, search_catalog, list_games, create_game, rename_game, archive_game, central_manager_inventory, central_manager_roles, central_manager_set_role, central_manager_move_products)
 from famgateway import create_qr as fam_create_qr, verify_payment as fam_verify_payment, close_famgateway_session
 
 logging.basicConfig(level=logging.INFO)
@@ -534,7 +534,10 @@ def game_keyboard(games):
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 def category_keyboard(categories, game="Free Fire"):
-    rows=[[InlineKeyboardButton(text=cat['name'],callback_data=f"category:{game_hash(game)}:{hashlib.sha256(cat['name'].encode('utf-8')).hexdigest()[:16]}", style="primary")] for cat in categories]
+    def label(name):
+        key=str(name).upper(); icon={"ROOT":"🛡️","NONROOT":"⚡","NONROOT+ IOS":"📱","IOS":"🍎","PC":"💻","GUILD GLORY":"🏆"}.get(key,"📂")
+        return f"{icon} {name}"
+    rows=[[InlineKeyboardButton(text=label(cat['name']),callback_data=f"category:{game_hash(game)}:{hashlib.sha256(cat['name'].encode('utf-8')).hexdigest()[:16]}", style="primary")] for cat in categories]
     rows.append([InlineKeyboardButton(text="🔙 Choose Game",callback_data="shop", style="primary")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
@@ -571,9 +574,13 @@ def _role_price(plan, user_or_reseller):
     return value if value>0 else None
 
 def _all_role_prices(plan):
-    return (f"👤 User: {_format_price(plan.get('price_inr'))}  |  "
-            f"🛍 Seller: {_format_price(plan.get('seller_price_inr'))}  |  "
-            f"👑 Reseller: {_format_price(plan.get('reseller_price_inr'))}")
+    user=float(plan.get("price_inr") or 0); seller=float(plan.get("seller_price_inr") or 0); reseller=float(plan.get("reseller_price_inr") or 0)
+    def saving(price):
+        return f" · save ₹{user-price:.2f}" if user>0 and price>0 and price<user else ""
+    return ("💎 <b>ROLE PRICE COMPARISON</b>\n"
+            f"👤 User: <b>{_format_price(user)}</b>\n"
+            f"🛍 Seller: <b>{_format_price(seller)}</b>{saving(seller)}\n"
+            f"👑 Reseller: <b>{_format_price(reseller)}</b>{saving(reseller)}")
 
 def price_details(p,user):
     value=_role_price(p,user)
@@ -2747,7 +2754,7 @@ async def stock_pick_plan(call:CallbackQuery,state:FSMContext):
 @dp.callback_query(F.data=="ac:search")
 async def ac_search_start(call:CallbackQuery,state:FSMContext):
     if not is_admin(call.from_user.id):await callback_answer(call,"Admin only",show_alert=True);return
-    await state.set_state(AdminState.search_catalog, list_games, create_game, rename_game, archive_game)
+    await state.set_state(AdminState.search_catalog)
     await call.message.answer("🔎 Send a category or product name to search:")
     await callback_answer(call)
 
@@ -3396,12 +3403,110 @@ async def run_webhook_server():
             log.exception("Central Manager listing apply failed")
             return web.json_response({"ok":False,"error":"listing_apply_failed"},status=500)
 
+    async def central_manage_catalog(request):
+        if not await central_auth(request): return web.json_response({"ok":False,"error":"unauthorized"},status=401)
+        game=request.query.get("game") or None
+        return web.json_response({"ok":True,"data":{"games":await list_games(),"categories":await list_categories(game=game) if game else await list_categories(),"products":await admin_all_products()}})
+
+    async def central_rename_category(request):
+        if not await central_auth(request): return web.json_response({"ok":False,"error":"unauthorized"},status=401)
+        try:
+            body=await request.json(); ok=await rename_category_admin(body.get("old_name"),body.get("new_name"),body.get("game") or "Free Fire")
+            return web.json_response({"ok":bool(ok)})
+        except Exception as exc:return web.json_response({"ok":False,"error":str(exc)},status=400)
+
+    async def central_delete_category(request):
+        if not await central_auth(request): return web.json_response({"ok":False,"error":"unauthorized"},status=401)
+        try:
+            body=await request.json(); deleted=await delete_category_admin(body.get("name"),body.get("game") or "Free Fire")
+            return web.json_response({"ok":True,"deleted_records":deleted,"warning":"Category products, plans and local stock were permanently deleted; order/payment history was retained."})
+        except Exception as exc:return web.json_response({"ok":False,"error":str(exc)},status=400)
+
+    async def central_edit_product(request):
+        if not await central_auth(request): return web.json_response({"ok":False,"error":"unauthorized"},status=401)
+        try:
+            body=await request.json(); ok=await edit_product(int(request.match_info["product_id"]),name=body.get("name"),category=body.get("category"),description=body.get("description"))
+            return web.json_response({"ok":bool(ok)})
+        except Exception as exc:return web.json_response({"ok":False,"error":str(exc)},status=400)
+
+    async def central_edit_plan(request):
+        if not await central_auth(request): return web.json_response({"ok":False,"error":"unauthorized"},status=401)
+        try:
+            body=await request.json(); ok=await edit_plan_admin(int(request.match_info["plan_id"]),duration=body.get("duration"),price_inr=body.get("user_price"),seller_price_inr=body.get("seller_price"),reseller_price_inr=body.get("reseller_price"))
+            return web.json_response({"ok":bool(ok)})
+        except Exception as exc:return web.json_response({"ok":False,"error":str(exc)},status=400)
+
+    async def central_delete_product(request):
+        if not await central_auth(request): return web.json_response({"ok":False,"error":"unauthorized"},status=401)
+        try:
+            result=await delete_product_admin(int(request.match_info["product_id"]))
+            return web.json_response({"ok":result=="DELETED","result":result,"warning":"Product, plans and local stock permanently deleted; order/payment history retained."})
+        except Exception as exc:return web.json_response({"ok":False,"error":str(exc)},status=400)
+
+    async def central_move_products(request):
+        if not await central_auth(request): return web.json_response({"ok":False,"error":"unauthorized"},status=401)
+        try:
+            body=await request.json(); count=await central_manager_move_products(body.get("product_ids") or [],body.get("game"),body.get("category"))
+            return web.json_response({"ok":True,"moved":count})
+        except Exception as exc:return web.json_response({"ok":False,"error":str(exc)},status=400)
+
+    async def central_inventory(request):
+        if not await central_auth(request): return web.json_response({"ok":False,"error":"unauthorized"},status=401)
+        return web.json_response({"ok":True,"items":await central_manager_inventory(int(request.query.get("limit",1000))),"summary":await admin_stock_summary()})
+
+    async def central_stock_status(request):
+        if not await central_auth(request): return web.json_response({"ok":False,"error":"unauthorized"},status=401)
+        try:
+            body=await request.json(); ok=await set_key_status(int(request.match_info["key_id"]),str(body.get("status") or "").upper())
+            return web.json_response({"ok":bool(ok)})
+        except Exception as exc:return web.json_response({"ok":False,"error":str(exc)},status=400)
+
+    async def central_stock_delete(request):
+        if not await central_auth(request): return web.json_response({"ok":False,"error":"unauthorized"},status=401)
+        try:
+            result=await remove_stock_key(int(request.match_info["key_id"]))
+            return web.json_response({"ok":result=="REMOVED","result":result,"error":"Sold keys or keys linked to an order cannot be deleted." if result=="SOLD" else None})
+        except Exception as exc:return web.json_response({"ok":False,"error":str(exc)},status=400)
+
+    async def central_stock_add(request):
+        if not await central_auth(request): return web.json_response({"ok":False,"error":"unauthorized"},status=401)
+        try:
+            body=await request.json(); plan_id=int(body.get("plan_id")); keys=body.get("keys") or []
+            if not isinstance(keys,list) or not keys or len(keys)>1000: raise ValueError("Provide 1-1000 keys")
+            added=await add_stock(plan_id,[str(x).strip() for x in keys if str(x).strip()])
+            return web.json_response({"ok":True,"added":added,"submitted":len(keys)})
+        except Exception as exc:return web.json_response({"ok":False,"error":str(exc)},status=400)
+
+    async def central_roles(request):
+        if not await central_auth(request): return web.json_response({"ok":False,"error":"unauthorized"},status=401)
+        return web.json_response({"ok":True,"users":await central_manager_roles()})
+
+    async def central_set_role(request):
+        if not await central_auth(request): return web.json_response({"ok":False,"error":"unauthorized"},status=401)
+        try:
+            body=await request.json(); ok=await central_manager_set_role(int(request.match_info["user_id"]),body.get("role"))
+            return web.json_response({"ok":bool(ok)})
+        except Exception as exc:return web.json_response({"ok":False,"error":str(exc)},status=400)
+
     app=web.Application(client_max_size=1024*1024)
     app.router.add_get("/health",health)
     app.router.add_get("/central-manager/capabilities",central_capabilities)
     app.router.add_get("/central-manager/catalog",central_catalog)
     app.router.add_post("/central-manager/listing/preview",central_preview)
     app.router.add_post("/central-manager/listing/apply",central_apply)
+    app.router.add_get("/central-manager/manage/catalog",central_manage_catalog)
+    app.router.add_post("/central-manager/manage/category/rename",central_rename_category)
+    app.router.add_post("/central-manager/manage/category/delete",central_delete_category)
+    app.router.add_patch("/central-manager/manage/products/{product_id}",central_edit_product)
+    app.router.add_delete("/central-manager/manage/products/{product_id}",central_delete_product)
+    app.router.add_patch("/central-manager/manage/plans/{plan_id}",central_edit_plan)
+    app.router.add_post("/central-manager/manage/products/move",central_move_products)
+    app.router.add_get("/central-manager/manage/inventory",central_inventory)
+    app.router.add_patch("/central-manager/manage/inventory/{key_id}",central_stock_status)
+    app.router.add_delete("/central-manager/manage/inventory/{key_id}",central_stock_delete)
+    app.router.add_post("/central-manager/manage/inventory",central_stock_add)
+    app.router.add_get("/central-manager/manage/roles",central_roles)
+    app.router.add_patch("/central-manager/manage/roles/{user_id}",central_set_role)
     app.router.add_post("/famgateway/webhook",famgateway_webhook)
     runner=web.AppRunner(app);await runner.setup();port=int(os.getenv("PORT","8080"));site=web.TCPSite(runner,"0.0.0.0",port);await site.start()
     log.info("Webhook listening on port %s",port)

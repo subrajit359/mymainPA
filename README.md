@@ -81,3 +81,9 @@ Phone verification accepts international Telegram contact numbers (7–15 digits
 The `central-manager/` folder contains a React dashboard and Node.js API for managing independently hosted bots. Deploy `central-manager/backend` to Railway and `central-manager/frontend` to Vercel; follow `central-manager/README.md`. Add `CENTRAL_MANAGER_API_KEY` to this bot's Railway variables, then connect it using the bot's public HTTPS base URL and that secret key. The website stores bot secrets encrypted and asks each bot's own server to fetch and apply catalog changes.
 
 The first completed receiver adapter is Panel Army. Other bots must implement the API contract in `central-manager/EXTERNAL_BOT_INTEGRATION.md` with a database-specific adapter before they can be connected.
+
+## Central Manager live catalog and operations
+
+The Panel Army server now exposes authenticated Central Manager endpoints for live catalog management, category/product operations, bulk moves, role-price editing, local key stock management, and Seller/Reseller account role management. Configure `CENTRAL_MANAGER_API_KEY` on this Railway service and use the same key in the Central Manager connection. The key must be non-empty; there is no enforced character-length minimum.
+
+Destructive category/product deletion permanently removes related plans and local keys while retaining financial/order history with product/plan references detached. Back up the database before destructive operations.

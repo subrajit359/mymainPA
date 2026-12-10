@@ -1293,13 +1293,14 @@ async def import_adminshops_catalog_products(products, game="Free Fire", selecte
 def _infer_adminshops_category(item):
     name=str(item.get("product_name") or "").upper()
     if item.get("needs_guild_id") or "GUILD GLORY" in name or "GLORY" in name: return "GUILD GLORY"
-    has_ios=bool(re.search(r"\bIOS\b",name))
-    has_nonroot="NONROOT" in name or "NON-ROOT" in name or "NON ROOT" in name
-    if has_ios and has_nonroot: return "NONROOT+ IOS"
-    if has_nonroot: return "NONROOT"
-    if has_ios: return "IOS"
-    if re.search(r"\bROOT\b",name): return "ROOT"
-    return "GUILD GLORY" if "GUILD" in name else "Other Products"
+    # Explicit product-family rules requested for automatic AdminShops categorization.
+    if re.search(r"\bPC\b", name): return "PC"
+    if "KERNEL" in name or re.search(r"\bROOT\b",name): return "ROOT"
+    if re.search(r"\bIPA\b",name): return "IOS"
+    if any(term in name for term in ("APKMOD", "PROXY", "WIRE")) or "NONROOT" in name or "NON-ROOT" in name or "NON ROOT" in name:
+        return "NONROOT"
+    if re.search(r"\bIOS\b",name): return "IOS"
+    return "Other Products"
 
 async def list_pending_glory_orders(limit=100):
     async with Session() as s:
@@ -1668,8 +1669,20 @@ async def list_keys(plan_id, status=None, limit=10, offset=0):
 # Button-driven catalogue administration
 async def admin_all_products():
     async with Session() as s:
-        rows=(await s.scalars(select(Product).where(Product.active == True).order_by(Product.category,Product.id))).all()
-        return [{"id":p.id,"name":p.name,"category":p.category,"active":p.active,"maintenance":bool(p.maintenance)} for p in rows]
+        rows=(await s.scalars(select(Product).where(Product.active == True).order_by(Product.game,Product.category,Product.id))).all()
+        ids=[p.id for p in rows]
+        plans=(await s.scalars(select(ProductPlan).where(ProductPlan.product_id.in_(ids),ProductPlan.active==True).order_by(ProductPlan.id))).all() if ids else []
+        pids=[pl.id for pl in plans]
+        stock_rows=(await s.execute(select(KeyStock.plan_id,KeyStock.status,func.count(KeyStock.id)).where(KeyStock.plan_id.in_(pids)).group_by(KeyStock.plan_id,KeyStock.status))).all() if pids else []
+        stock={}
+        for plan_id,status,count in stock_rows: stock.setdefault(plan_id,{})[status]=int(count)
+        by_product={}
+        for pl in plans:
+            counts=stock.get(pl.id,{})
+            by_product.setdefault(pl.product_id,[]).append({"id":pl.id,"duration":pl.duration,"pid":pl.adminshops_pid,
+                "user_price":float(pl.price_inr or 0),"seller_price":float(pl.seller_price_inr or 0),"reseller_price":float(pl.reseller_price_inr or 0),
+                "available":counts.get("AVAILABLE",0),"sold":counts.get("SOLD",0),"expired":counts.get("EXPIRED",0)})
+        return [{"id":p.id,"name":p.name,"category":p.category,"game":p.game,"listing_source":p.listing_source,"active":p.active,"maintenance":bool(p.maintenance),"plans":by_product.get(p.id,[])} for p in rows]
 
 async def admin_all_plans(product_id):
     async with Session() as s:
@@ -1809,6 +1822,45 @@ async def search_catalog(term, limit=30):
             stmt=stmt.where(or_(Product.name.ilike(like),Product.category.ilike(like),Product.description.ilike(like)))
         rows=(await s.scalars(stmt)).all()
         return [{'id':p.id,'name':p.name,'category':p.category,'maintenance':bool(p.maintenance)} for p in rows]
+
+async def central_manager_inventory(limit=1000):
+    """Return admin-only local inventory with product/plan labels and key status."""
+    async with Session() as s:
+        rows=(await s.execute(select(KeyStock, Product, ProductPlan)
+            .join(Product, Product.id==KeyStock.product_id)
+            .outerjoin(ProductPlan, ProductPlan.id==KeyStock.plan_id)
+            .order_by(KeyStock.id.desc()).limit(max(1,min(int(limit),5000))))).all()
+        return [{"key_id":k.id,"product_id":p.id,"product_name":p.name,"game":p.game,"category":p.category,
+            "plan_id":pl.id if pl else None,"duration":pl.duration if pl else "Unassigned",
+            "pid":pl.adminshops_pid if pl else None,"key_text":k.key_text,"status":k.status,
+            "order_id":k.order_id,"created_at":k.created_at.isoformat() if k.created_at else None} for k,p,pl in rows]
+
+async def central_manager_roles(limit=1000):
+    async with Session() as s:
+        rows=(await s.scalars(select(User).order_by(User.created_at.desc()).limit(max(1,min(int(limit),5000))))).all()
+        return [{"user_id":u.user_id,"username":u.username,"full_name":u.full_name,"phone":u.phone,
+            "wallet_balance":float(u.wallet_balance or 0),"role":"reseller" if u.is_reseller else ("seller" if u.is_seller else "user"),
+            "is_seller":bool(u.is_seller),"is_reseller":bool(u.is_reseller),"created_at":u.created_at.isoformat() if u.created_at else None} for u in rows]
+
+async def central_manager_set_role(user_id, role):
+    if role not in ("user","seller","reseller"): return False
+    async with Session() as s:
+        u=await s.get(User,int(user_id))
+        if not u:return False
+        u.is_seller=role in ("seller","reseller")
+        u.is_reseller=role=="reseller"
+        await s.commit();return True
+
+async def central_manager_move_products(product_ids, game, category):
+    ids=sorted({int(x) for x in product_ids})
+    game=str(game or "").strip(); category=str(category or "").strip()
+    if not ids or not game or not category or len(game)>80 or len(category)>100: raise ValueError("Select products, game and category")
+    async with Session() as s:
+        async with s.begin():
+            await s.execute(text("INSERT INTO games(name,active) VALUES (:game,TRUE) ON CONFLICT(name) DO UPDATE SET active=TRUE"),{"game":game})
+            await s.execute(text("INSERT INTO product_categories(game,name) VALUES (:game,:category) ON CONFLICT DO NOTHING"),{"game":game,"category":category})
+            result=await s.execute(update(Product).where(Product.id.in_(ids)).values(game=game,category=category))
+            return int(result.rowcount or 0)
 
 async def stock_export(plan_id, status='AVAILABLE', limit=5000):
     async with Session() as s:
