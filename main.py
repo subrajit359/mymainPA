@@ -560,7 +560,7 @@ def game_hash(name):
 
 def game_keyboard(games):
     rows=[[InlineKeyboardButton(text=f"🎮 {name}",callback_data=f"game:{game_hash(name)}",style="primary")] for name in games]
-    rows.append([InlineKeyboardButton(text="🔙 Back to Menu",callback_data="home",style="danger")])
+    rows.append([InlineKeyboardButton(text="⏮ Back to Menu",callback_data="home",style="danger")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 def category_keyboard(categories, game="Free Fire"):
