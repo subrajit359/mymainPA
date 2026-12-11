@@ -320,10 +320,51 @@ async def get_or_create_user(user_id, username, full_name):
         await s.commit()
         return created
 
+async def _effective_role_for_user(session, user):
+    """Resolve active benefits from permanent role ownership and current wallet balance."""
+    if not user:
+        return "user"
+    settings = {
+        row.key: row.value
+        for row in (await session.scalars(
+            select(BotSetting).where(BotSetting.key.in_(
+                ("seller_min_wallet_balance", "reseller_min_wallet_balance")
+            ))
+        )).all()
+    }
+    try:
+        seller_min = max(0.0, float(settings.get("seller_min_wallet_balance", 0) or 0))
+        reseller_min = max(0.0, float(settings.get("reseller_min_wallet_balance", 0) or 0))
+        balance = float(user.wallet_balance or 0)
+    except (TypeError, ValueError):
+        seller_min = reseller_min = balance = 0.0
+    if user.is_seller:
+        if balance >= max(seller_min, reseller_min):
+            return "seller"
+        if balance >= reseller_min:
+            return "reseller"
+        return "user"
+    if user.is_reseller and balance >= reseller_min:
+        return "reseller"
+    return "user"
+
+
 async def get_user(user_id):
     async with Session() as s:
         u = await s.get(User, user_id)
-        return {"user_id":u.user_id,"username":u.username,"full_name":u.full_name,"created_at":u.created_at,"wallet_balance":float(u.wallet_balance or 0),"is_reseller":u.is_reseller,"is_seller":u.is_seller,"is_banned":u.is_banned,"phone":u.phone} if u else None
+        if not u:
+            return None
+        balance = float(u.wallet_balance or 0)
+        effective_role = await _effective_role_for_user(s, u)
+        return {
+            "user_id":u.user_id,"username":u.username,"full_name":u.full_name,
+            "created_at":u.created_at,"wallet_balance":balance,
+            # is_* fields retain permanent ownership for admin/history compatibility.
+            "is_reseller":bool(u.is_reseller),"is_seller":bool(u.is_seller),
+            "has_reseller_role":bool(u.is_reseller),"has_seller_role":bool(u.is_seller),
+            "effective_role":effective_role,
+            "is_banned":u.is_banned,"phone":u.phone
+        }
 
 async def is_user_banned(user_id):
     async with Session() as s:
@@ -546,7 +587,8 @@ async def create_order(user_id, plan_id, amount, quantity=1, payment_method="FAM
     if pl.get("maintenance"): raise ValueError(f"{pl['product_name']} is under maintenance")
     if pl.get("needs_guild_id") and not (guild_id and str(guild_id).isdigit()): raise ValueError("A valid Guild ID is required")
     if pl.get("needs_guild_id") and int(quantity) != 1: raise ValueError("Guild Glory orders must have quantity 1")
-    expected_unit=(pl['reseller_price_inr'] if user.get('is_reseller') else (pl.get('seller_price_inr') if user.get('is_seller') else pl['price_inr']))
+    effective_role=user.get('effective_role') or ('seller' if user.get('is_seller') else ('reseller' if user.get('is_reseller') else 'user'))
+    expected_unit=(pl['reseller_price_inr'] if effective_role=='reseller' else (pl.get('seller_price_inr') if effective_role=='seller' else pl['price_inr']))
     if not math.isfinite(float(expected_unit or 0)) or float(expected_unit or 0) <= 0:
         raise ValueError("Price is not set for your account type")
     expected=round(float(expected_unit)*int(quantity),2)
@@ -612,7 +654,8 @@ async def pay_wallet(user_id, plan_id, quantity=1, idempotency_token=None, guild
                 raise ValueError(f"{product.name} is under maintenance")
             if pl.needs_guild_id and (not guild_id or not str(guild_id).isdigit() or int(quantity) != 1):
                 raise ValueError("A valid Guild ID is required; Guild Glory quantity must be 1")
-            unit_price=float(pl.reseller_price_inr if u.is_reseller else (pl.seller_price_inr if u.is_seller else pl.price_inr))
+            effective_role=await _effective_role_for_user(s,u)
+            unit_price=float(pl.reseller_price_inr if effective_role=='reseller' else (pl.seller_price_inr if effective_role=='seller' else pl.price_inr))
             amount=round(unit_price*quantity,2)
             if not math.isfinite(unit_price) or not math.isfinite(amount) or amount <= 0:
                 raise ValueError("Price is not set for your account type")
@@ -1441,8 +1484,19 @@ async def upgrade_user_role(user_id, target_role):
             if not math.isfinite(cashback_percent) or not 0<=cashback_percent<=100: raise ValueError("Role upgrade configuration is invalid. Please contact admin.")
             cashback=round(fee*cashback_percent/100,2)
             net=round(fee-cashback,2)
-            if float(u.wallet_balance or 0)<fee: raise ValueError(f"Insufficient wallet balance. You need ₹{fee:.2f} to complete this upgrade.")
-            u.wallet_balance=round(float(u.wallet_balance or 0)-fee+cashback,2)
+            current_balance=float(u.wallet_balance or 0)
+            if current_balance<fee: raise ValueError(f"Insufficient wallet balance. You need ₹{fee:.2f} to complete this upgrade.")
+            # A newly purchased role must remain eligible after the fee/cashback transaction.
+            min_key="seller_min_wallet_balance" if role=="seller" else "reseller_min_wallet_balance"
+            min_value=await s.scalar(select(BotSetting.value).where(BotSetting.key==min_key))
+            minimum=max(0.0,float(min_value or 0))
+            if role=="seller":
+                reseller_min_value=await s.scalar(select(BotSetting.value).where(BotSetting.key=="reseller_min_wallet_balance"))
+                minimum=max(minimum,max(0.0,float(reseller_min_value or 0)))
+            resulting_balance=round(current_balance-net,2)
+            if resulting_balance<minimum:
+                raise ValueError(f"After the upgrade charge, your wallet must retain at least ₹{minimum:.2f}. Add ₹{minimum-resulting_balance:.2f} more and try again.")
+            u.wallet_balance=resulting_balance
             if role=="seller": u.is_seller=True; u.is_reseller=False
             else: u.is_reseller=True; u.is_seller=False
             debit_ref=f"ROLE_UPGRADE_DEBIT:{u.user_id}:{role}"
