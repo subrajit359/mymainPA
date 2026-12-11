@@ -1770,6 +1770,34 @@ async def deactivate_plan_admin(plan_id):
         if not p:return False
         p.active=False;await s.commit();return True
 
+async def migrate_nonroot_category_name():
+    """Rename NONROOT to NONROOT + IOS across every game, merging if target exists."""
+    old_name="NONROOT"
+    new_name="NONROOT + IOS"
+    async with Session() as s:
+        async with s.begin():
+            games=(await s.scalars(select(Game.name))).all()
+            for game in games:
+                old_rows=(await s.scalars(select(Product).where(
+                    Product.game==game,
+                    func.lower(func.trim(Product.category))==old_name.casefold()
+                ))).all()
+                old_category=await s.get(ProductCategory,(game,old_name))
+                if not old_rows and not old_category:
+                    continue
+                target=(await s.scalars(select(ProductCategory).where(
+                    ProductCategory.game==game,
+                    func.lower(func.trim(ProductCategory.name))==new_name.casefold()
+                ))).first()
+                for product in old_rows:
+                    product.category=new_name
+                if old_category:
+                    await s.delete(old_category)
+                if not target:
+                    s.add(ProductCategory(game=game,name=new_name))
+    return True
+
+
 async def rename_category_admin(old_name, new_name, game="Free Fire"):
     new_name=(new_name or "").strip()
     game=(game or "").strip()
