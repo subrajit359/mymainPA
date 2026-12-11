@@ -42,6 +42,9 @@ class CheckoutState(StatesGroup):
 class ContactState(StatesGroup):
     waiting_contact=State()
 
+class StoreSearchState(StatesGroup):
+    waiting_keyword=State()
+
 class AdminState(StatesGroup):
     search_user=State()
     search_catalog=State()
@@ -486,11 +489,17 @@ def main_keyboard(is_reseller=False,is_seller=False):
     elif is_reseller:
         rows.append([InlineKeyboardButton(text="🎰 Lucky Spin",callback_data="spin", style="primary"),InlineKeyboardButton(text="📊 Reseller Dashboard",callback_data="reseller", style="primary")])
     else:
-        rows.append([InlineKeyboardButton(text="🎰 Lucky Spin",callback_data="spin", style="primary"),InlineKeyboardButton(text="💎 Upgrade Role",callback_data="roleupgrade", style="primary")])
+        rows.append([InlineKeyboardButton(text="🎰 Lucky Spin",callback_data="spin", style="primary")])
     rows.extend([
         [InlineKeyboardButton(text="📥 Download Files",callback_data="downloads", style="primary"),InlineKeyboardButton(text="📺 How to Use",callback_data="howto", style="primary")],
         [InlineKeyboardButton(text="🎧 Support",callback_data="support", style="primary")],
     ])
+    # Resellers can progress to Seller; this is intentionally the final row.
+    # Sellers never receive an upgrade button, and normal users keep the existing role-upgrade flow.
+    if is_reseller and not is_seller:
+        rows.append([InlineKeyboardButton(text="⬆️ Update to Seller",callback_data="roleupgrade", style="success")])
+    elif not is_reseller and not is_seller:
+        rows.append([InlineKeyboardButton(text="💎 Upgrade Role",callback_data="roleupgrade", style="primary")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 def render_role_dashboard(stats, role_label):
@@ -559,19 +568,28 @@ def game_keyboard(games):
 
 def category_keyboard(categories, game="Free Fire"):
     def label(name):
-        key=str(name).upper(); icon={"ROOT":"🛡️","NONROOT":"⚡","NONROOT+ IOS":"📱","IOS":"🍎","PC":"💻","GUILD GLORY":"🏆"}.get(key,"📂")
+        key=str(name).upper()
+        icon={"ROOT":"🛡️","NONROOT":"⚡","NONROOT+ IOS":"📱","IOS":"🍎","PC":"💻","GUILD GLORY":"🏆"}.get(key,"📂")
         return f"{icon} {name}"
-    rows=[[InlineKeyboardButton(text=label(cat['name']),callback_data=f"category:{game_hash(game)}:{hashlib.sha256(cat['name'].encode('utf-8')).hexdigest()[:16]}", style="primary")] for cat in categories]
-    rows.append([InlineKeyboardButton(text="🔙 Choose Game",callback_data="shop", style="primary")])
+    rows=[[InlineKeyboardButton(text=label(cat["name"]),callback_data=f"category:{game_hash(game)}:{hashlib.sha256(cat['name'].encode('utf-8')).hexdigest()[:16]}",style="primary")] for cat in categories]
+    rows.append([InlineKeyboardButton(text="🔴 Back",callback_data="shop",style="danger")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
-def product_keyboard(products):
-    rows=[[InlineKeyboardButton(
-        text=(f"🛠️ {p['name']} · Maintenance" if p.get("maintenance") else p['name']),
-        callback_data=f"product:{p['id']}",
-        style="danger" if p.get("maintenance") else "primary"
-    )] for p in products]
-    rows.append([InlineKeyboardButton(text="🔙 All Categories",callback_data="shop", style="primary")])
+def filter_category_products(products, category_name):
+    """Apply the requested product-name keyword rule only to NONROOT + IOS."""
+    if str(category_name or "").strip().casefold() != "nonroot + ios":
+        return products
+    allowed_keywords = ("NONROOT + IOS", "APKMOD", "NONROOT", "PROXY")
+    return [
+        product for product in products
+        if any(keyword.casefold() in str(product.get("name", "")).casefold()
+               for keyword in allowed_keywords)
+    ]
+
+def product_keyboard(products, back_callback="shop"):
+    # One product per row; original product names remain unchanged.
+    rows=[[InlineKeyboardButton(text=(f"🛠️ {p['name']} · Maintenance" if p.get("maintenance") else p['name']),callback_data=f"product:{p['id']}",style="primary")] for p in products]
+    rows.append([InlineKeyboardButton(text="🔴 Back",callback_data=back_callback,style="danger")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 def _format_price(value):
@@ -779,6 +797,7 @@ async def category(call:CallbackQuery):
     if not name:
         await callback_answer(call, "Category list changed. Please open the shop again.", show_alert=True);return
     products=await list_products(category=name,game=game)
+    products=filter_category_products(products,name)
     if not products:
         await call.message.edit_text(
             f"📂 <b>{html.escape(name)}</b>\n\nThere are no products in this category yet. Please check back later.",
@@ -787,10 +806,53 @@ async def category(call:CallbackQuery):
             ])
         )
         await callback_answer(call);return
-    kb=product_keyboard(products)
-    kb.inline_keyboard[-1]=[InlineKeyboardButton(text="🔙 Categories",callback_data=f"game:{game_hash(game)}",style="primary")]
-    await call.message.edit_text(f"🎮 <b>{html.escape(game.upper())}</b> · 📂 <b>{html.escape(name.upper())}</b>\n\n✨ Available Products\n\n💎 Premium Keys\n⚡ Instant Delivery\n🔒 Secure Payment\n📞 Support\n\n🛒 Select a product below:",reply_markup=kb)
+    kb=product_keyboard(products,back_callback=f"game:{game_hash(game)}")
+    kb.inline_keyboard.insert(-1,[InlineKeyboardButton(text="🔎 Search by Keyword",callback_data=f"storesearch:{game_hash(game)}:{hashlib.sha256(name.encode('utf-8')).hexdigest()[:16]}",style="success")])
+    await call.message.edit_text(f"🎮 <b>{html.escape(game.upper())}</b> · 📂 <b>{html.escape(name.upper())}</b>\\n\\n✨ Available Products\\n\\n💎 Premium Keys\\n⚡ Instant Delivery\\n🔒 Secure Payment\\n📞 Support\\n\\n🛒 Select a product below:",reply_markup=kb)
     await callback_answer(call)
+
+@dp.callback_query(F.data.startswith("storesearch:"))
+async def store_search_start(call:CallbackQuery,state:FSMContext):
+    parts=call.data.split(":")
+    game=next((g for g in await list_games() if len(parts)==3 and game_hash(g)==parts[1]),None)
+    if not game:
+        await callback_answer(call,"Game list changed. Reopen the shop.",show_alert=True)
+        return
+    categories=await list_categories(game=game)
+    category_name=next((c["name"] for c in categories if hashlib.sha256(c["name"].encode("utf-8")).hexdigest()[:16]==parts[2]),None)
+    if not category_name:
+        await callback_answer(call,"Category list changed. Reopen the shop.",show_alert=True)
+        return
+    await state.set_state(StoreSearchState.waiting_keyword)
+    await state.update_data(search_game=game,search_category=category_name)
+    await call.message.answer(f"🔎 <b>Search {html.escape(category_name)}</b>\\n\\nSend a keyword to filter products in this category.\\nSend /cancel to stop.",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🔴 Back to Category",callback_data=f"category:{game_hash(game)}:{parts[2]}",style="danger")]]))
+    await callback_answer(call)
+
+@dp.message(StoreSearchState.waiting_keyword,F.text)
+async def store_search_keyword(message:Message,state:FSMContext):
+    keyword=(message.text or "").strip()
+    if keyword.lower()=="/cancel":
+        await state.clear()
+        await message.answer("Search cancelled. Open the shop to continue.")
+        return
+    if not keyword or len(keyword)>80:
+        await message.answer("Please send a keyword up to 80 characters.")
+        return
+    data=await state.get_data()
+    game=data.get("search_game")
+    category_name=data.get("search_category")
+    products=await list_products(category=category_name,game=game)
+    products=filter_category_products(products,category_name)
+    matches=[p for p in products if keyword.casefold() in str(p.get("name","")).casefold()]
+    await state.clear()
+    if not matches:
+        await message.answer(f"🔎 No products found for <b>{html.escape(keyword)}</b> in <b>{html.escape(category_name or '')}</b>.",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🔴 Back to Category",callback_data=f"game:{game_hash(game)}",style="danger")]]))
+        return
+    kb=product_keyboard(matches,back_callback=f"game:{game_hash(game)}")
+    kb.inline_keyboard.insert(-1,[InlineKeyboardButton(text="🔎 Search Again",callback_data=f"storesearch:{game_hash(game)}:{hashlib.sha256(category_name.encode('utf-8')).hexdigest()[:16]}",style="success")])
+    await message.answer(f"🔎 <b>Search results for: {html.escape(keyword)}</b>\\n📂 {html.escape(category_name or '')} · {len(matches)} product(s)",reply_markup=kb)
 
 @dp.callback_query(F.data.startswith("feedproduct:"))
 async def feed_product_view(call:CallbackQuery):
