@@ -1160,7 +1160,52 @@ async def user_order_stats(user_id):
         return {"orders":count,"spent":spent}
 
 
-async def preview_adminshops_catalog_products(products, game="Free Fire", selected_ids=None):
+async def role_dashboard_stats(user_id, role):
+    """INR-only lifetime and current-month paid order stats for a reseller or seller."""
+    role=str(role or "").lower()
+    if role not in {"reseller", "seller"}: raise ValueError("Invalid dashboard role")
+    india_tz=timezone(timedelta(hours=5, minutes=30))
+    now=datetime.now(india_tz)
+    month_local=now.replace(day=1,hour=0,minute=0,second=0,microsecond=0)
+    month_start_utc=month_local.astimezone(timezone.utc)
+    paid_filter=(Order.user_id==int(user_id), Order.status=="PAID", Order.payment_method.notin_(("TOPUP","FAM_TOPUP")))
+    async with Session() as s:
+        user=await s.get(User,int(user_id))
+        if not user: raise ValueError("User not found")
+        total_orders=int(await s.scalar(select(func.count(Order.order_id)).where(*paid_filter)) or 0)
+        total_spent=float(await s.scalar(select(func.coalesce(func.sum(Order.amount_inr),0)).where(*paid_filter)) or 0)
+        month_filter=(*paid_filter, Order.paid_at>=month_start_utc)
+        month_orders=int(await s.scalar(select(func.count(Order.order_id)).where(*month_filter)) or 0)
+        month_spent=float(await s.scalar(select(func.coalesce(func.sum(Order.amount_inr),0)).where(*month_filter)) or 0)
+        upi_spent=float(await s.scalar(select(func.coalesce(func.sum(Order.amount_inr),0)).where(*paid_filter, Order.payment_method!="WALLET")) or 0)
+        month_upi=float(await s.scalar(select(func.coalesce(func.sum(Order.amount_inr),0)).where(*month_filter, Order.payment_method!="WALLET")) or 0)
+        # Estimate savings against the standard customer price using each order's plan.
+        base_expr=func.greatest((ProductPlan.price_inr - (Order.amount_inr / func.nullif(Order.quantity,0))) * Order.quantity, 0)
+        saved=float(await s.scalar(select(func.coalesce(func.sum(base_expr),0)).select_from(Order).join(ProductPlan,ProductPlan.id==Order.plan_id).where(*paid_filter)) or 0)
+        special_price_count=int(await s.scalar(select(func.count(ProductPlan.id)).where(ProductPlan.active==True, ProductPlan.reseller_price_inr>0 if role=="reseller" else ProductPlan.seller_price_inr>0)) or 0)
+        return {"orders":total_orders,"upi":round(upi_spent,2),"balance":round(float(user.wallet_balance or 0),2),"total":round(total_spent,2),"saved":round(saved,2),"month_orders":month_orders,"month_upi":round(month_upi,2),"month_total":round(month_spent,2),"special_prices":special_price_count}
+
+
+def _adminshops_role_prices(item, price_sources=None, price_adjustments=None):
+    """Resolve each local role price from a selectable supplier field plus INR adjustment."""
+    sources = price_sources or {}
+    adjustments = price_adjustments or {}
+    field_map = {"price": "price", "userprice": "default_user_price", "reseller_price": "default_reseller_price"}
+    defaults = {"normal": "userprice", "seller": "price", "reseller": "reseller_price"}
+    result = {}
+    for role, output_key in (("user", "normal"), ("seller", "seller"), ("reseller", "reseller")):
+        source = sources.get(role, defaults[output_key])
+        if source not in field_map:
+            source = defaults[output_key]
+        raw = item.get(field_map[source])
+        base = float(raw if raw not in (None, "") else 0)
+        delta_raw = adjustments.get(role, 0)
+        delta = 0.0 if delta_raw in (None, "") else float(delta_raw)
+        result[output_key] = round(max(0.0, base + delta), 2)
+    return result
+
+
+async def preview_adminshops_catalog_products(products, game="Free Fire", selected_ids=None, price_sources=None, price_adjustments=None):
     """Read-only preview of API inserts/updates and protected manual conflicts."""
     selected={str(x) for x in selected_ids} if selected_ids is not None else None
     grouped={}
@@ -1185,7 +1230,7 @@ async def preview_adminshops_catalog_products(products, game="Free Fire", select
             for item in items:
                 pid=str(item.get("product_id")); duration=str(item.get("duration") or "").strip()
                 try:
-                    prices={"normal":float(item.get("default_user_price") or 0),"seller":float(item.get("price") or 0),"reseller":float(item.get("default_reseller_price") or 0)}
+                    prices=_adminshops_role_prices(item, price_sources, price_adjustments)
                 except (TypeError,ValueError): continue
                 if not all(math.isfinite(v) and 0<=v<=500000 for v in prices.values()): continue
                 plan=(await s.scalars(select(ProductPlan).where(ProductPlan.adminshops_pid==pid))).first()
@@ -1210,7 +1255,7 @@ async def preview_adminshops_catalog_products(products, game="Free Fire", select
             if product_info["plans"]: summary["products"].append(product_info)
     return summary
 
-async def import_adminshops_catalog_products(products, game="Free Fire", selected_ids=None):
+async def import_adminshops_catalog_products(products, game="Free Fire", selected_ids=None, price_sources=None, price_adjustments=None):
     """Import API products without touching manual catalogue rows, keys or stock.
 
     Existing API-owned PIDs refresh their INR role prices and Guild ID flag.
@@ -1243,9 +1288,10 @@ async def import_adminshops_catalog_products(products, game="Free Fire", selecte
                     pid=str(item.get("product_id"))
                     duration=str(item.get("duration") or "").strip()
                     try:
-                        normal=float(item.get("default_user_price") or 0)
-                        seller=float(item.get("price") or 0)
-                        reseller=float(item.get("default_reseller_price") or 0)
+                        resolved=_adminshops_role_prices(item, price_sources, price_adjustments)
+                        normal=resolved["normal"]
+                        seller=resolved["seller"]
+                        reseller=resolved["reseller"]
                     except (TypeError,ValueError):
                         continue
                     if not all(math.isfinite(x) for x in (normal,seller,reseller)) or min(normal,seller,reseller)<0 or max(normal,seller,reseller)>500000: continue
@@ -1355,18 +1401,25 @@ async def refund_adminshops_glory_failed(order_id, note="Guild Glory launch fail
 async def set_reseller(user_id, enabled=True):
     async with Session() as s:
         u=await s.get(User,user_id)
-        if u:
-            u.is_reseller=enabled
-            if enabled: u.is_seller=False
-            await s.commit()
+        if not u: return False
+        if enabled and u.is_seller: return False
+        u.is_reseller=bool(enabled)
+        await s.commit()
+        return True
 
 async def set_seller(user_id, enabled=True):
     async with Session() as s:
         u=await s.get(User,user_id)
-        if u:
-            u.is_seller=enabled
-            if enabled: u.is_reseller=False
-            await s.commit()
+        if not u: return False
+        if enabled and (not u.is_reseller or u.is_seller): return False
+        if enabled:
+            # Atomic role transfer: reseller list loses the account as seller list gains it.
+            u.is_reseller=False
+            u.is_seller=True
+        else:
+            u.is_seller=False
+        await s.commit()
+        return True
 
 async def upgrade_user_role(user_id, target_role):
     """Atomically charge configured gross fee, credit cashback, and grant role."""
@@ -1378,8 +1431,8 @@ async def upgrade_user_role(user_id, target_role):
         async with s.begin():
             u=await s.scalar(select(User).where(User.user_id==int(user_id)).with_for_update())
             if not u: raise ValueError("User not found")
-            if role=="seller" and (u.is_seller or u.is_reseller): raise ValueError("Your account already has this role or a higher role")
-            if role=="reseller" and u.is_reseller: raise ValueError("You are already a reseller")
+            if role=="seller" and (not u.is_reseller or u.is_seller): raise ValueError("You must become a Reseller before upgrading to Seller")
+            if role=="reseller" and (u.is_reseller or u.is_seller): raise ValueError("This upgrade is not available for your current role")
             fee_value=await s.scalar(select(BotSetting.value).where(BotSetting.key==fee_key))
             cashback_value=await s.scalar(select(BotSetting.value).where(BotSetting.key==cashback_key))
             fee=float(fee_value if fee_value is not None else 100)
@@ -1390,7 +1443,7 @@ async def upgrade_user_role(user_id, target_role):
             net=round(fee-cashback,2)
             if float(u.wallet_balance or 0)<fee: raise ValueError(f"Insufficient wallet balance. You need ₹{fee:.2f} to complete this upgrade.")
             u.wallet_balance=round(float(u.wallet_balance or 0)-fee+cashback,2)
-            if role=="seller": u.is_seller=True
+            if role=="seller": u.is_seller=True; u.is_reseller=False
             else: u.is_reseller=True; u.is_seller=False
             debit_ref=f"ROLE_UPGRADE_DEBIT:{u.user_id}:{role}"
             cashback_ref=f"ROLE_UPGRADE_CASHBACK:{u.user_id}:{role}"
@@ -1754,7 +1807,7 @@ async def category_products_admin(name, game="Free Fire"):
 
 async def list_resellers(limit=50):
     async with Session() as s:
-        rows=(await s.scalars(select(User).where(User.is_reseller==True).order_by(User.created_at.desc()).limit(limit))).all()
+        rows=(await s.scalars(select(User).where(User.is_reseller==True, User.is_seller==False).order_by(User.created_at.desc()).limit(limit))).all()
         return [{"user_id":u.user_id,"username":u.username,"full_name":u.full_name,"wallet_balance":float(u.wallet_balance or 0)} for u in rows]
 
 
@@ -1850,7 +1903,7 @@ async def central_manager_roles(limit=1000):
     async with Session() as s:
         rows=(await s.scalars(select(User).order_by(User.created_at.desc()).limit(max(1,min(int(limit),5000))))).all()
         return [{"user_id":u.user_id,"username":u.username,"full_name":u.full_name,"phone":u.phone,
-            "wallet_balance":float(u.wallet_balance or 0),"role":"reseller" if u.is_reseller else ("seller" if u.is_seller else "user"),
+            "wallet_balance":float(u.wallet_balance or 0),"role":"seller" if u.is_seller else ("reseller" if u.is_reseller else "user"),
             "is_seller":bool(u.is_seller),"is_reseller":bool(u.is_reseller),"created_at":u.created_at.isoformat() if u.created_at else None} for u in rows]
 
 async def central_manager_set_role(user_id, role):
@@ -1858,8 +1911,10 @@ async def central_manager_set_role(user_id, role):
     async with Session() as s:
         u=await s.get(User,int(user_id))
         if not u:return False
-        u.is_seller=role in ("seller","reseller")
-        u.is_reseller=role=="reseller"
+        # Keep the same progression as the bot: a customer cannot jump directly to Seller.
+        if role=="seller" and (not u.is_reseller or u.is_seller): return False
+        u.is_seller=(role=="seller")
+        u.is_reseller=(role=="reseller")
         await s.commit();return True
 
 async def central_manager_move_products(product_ids, game, category):

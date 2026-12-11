@@ -14,7 +14,7 @@ from aiogram import BaseMiddleware
 from config import BOT_TOKEN, ADMIN_IDS, PUBLIC_BASE_URL, FAMGATEWAY_API_KEY, ADMIN_NOTIFICATION_BOT_TOKEN
 from db import (init_db, close_db, is_user_banned, get_or_create_user, list_categories, list_products, get_product, get_plan,
                 create_order, get_order, fulfill_paid_order, credit_wallet_for_no_stock, add_product, add_plan, add_stock, create_topup_order, fulfill_wallet_topup, set_famgateway_order_id, get_order_by_famgateway_id,
-                list_orders, get_user, pay_wallet, expire_order, dashboard_stats, search_users,
+                list_orders, get_user, pay_wallet, expire_order, dashboard_stats, search_users, role_dashboard_stats,
                 admin_orders as db_admin_orders, admin_user, admin_users_overview, admin_users_page, set_banned, adjust_wallet, wallet_history, admin_stock_summary,
                 set_reseller, set_seller, upgrade_user_role, set_key_status, preview_adminshops_catalog_products, import_adminshops_catalog_products, set_adminshops_launch, complete_adminshops_glory_order, refund_adminshops_glory_failed, list_pending_glory_orders, set_reseller_pricing, edit_product, deactivate_product, create_coupon, set_user_phone,
                 set_bot_setting, get_bot_settings, recent_admin_logs, admin_log, record_refund, refund_history, list_keys, user_order_stats, list_resellers, list_sellers, list_coupons, update_coupon, delete_coupon, set_product_maintenance, find_duplicate_stock_keys, remove_stock_key, delete_category_admin, delete_product_admin,
@@ -481,10 +481,10 @@ def main_keyboard(is_reseller=False,is_seller=False):
         [InlineKeyboardButton(text="📦 My Orders",callback_data="orders", style="primary"),InlineKeyboardButton(text="👤 Profile",callback_data="profile", style="primary")],
         [InlineKeyboardButton(text="💰 Add Balance",callback_data="balance", style="primary"),InlineKeyboardButton(text="🎁 Referral",callback_data="referral", style="primary")],
     ]
-    if is_reseller:
-        rows.append([InlineKeyboardButton(text="🎰 Lucky Spin",callback_data="spin", style="primary"),InlineKeyboardButton(text="⚡ Reseller Dashboard",callback_data="reseller", style="primary")])
-    elif is_seller:
-        rows.append([InlineKeyboardButton(text="🎰 Lucky Spin",callback_data="spin", style="primary"),InlineKeyboardButton(text="💎 Upgrade to Reseller",callback_data="roleupgrade", style="primary")])
+    if is_seller:
+        rows.append([InlineKeyboardButton(text="🎰 Lucky Spin",callback_data="spin", style="primary"),InlineKeyboardButton(text="📊 Seller Dashboard",callback_data="seller_dashboard", style="primary")])
+    elif is_reseller:
+        rows.append([InlineKeyboardButton(text="🎰 Lucky Spin",callback_data="spin", style="primary"),InlineKeyboardButton(text="📊 Reseller Dashboard",callback_data="reseller", style="primary")])
     else:
         rows.append([InlineKeyboardButton(text="🎰 Lucky Spin",callback_data="spin", style="primary"),InlineKeyboardButton(text="💎 Upgrade Role",callback_data="roleupgrade", style="primary")])
     rows.extend([
@@ -492,6 +492,29 @@ def main_keyboard(is_reseller=False,is_seller=False):
         [InlineKeyboardButton(text="🎧 Support",callback_data="support", style="primary")],
     ])
     return InlineKeyboardMarkup(inline_keyboard=rows)
+
+def render_role_dashboard(stats, role_label):
+    role_label=role_label.upper()
+    benefit_label="RESELLER" if role_label=="RESELLER" else "SELLER"
+    return (
+        f"📊 ━━ {role_label} DASHBOARD ━━\n\n"
+        "📊 ALL TIME STATS\n"
+        f"├ 🛒 Total Orders: {stats['orders']}\n"
+        f"├ 🇮🇳 UPI: ₹{stats['upi']:.2f}\n"
+        f"├ 💰 Balance: ₹{stats['balance']:.2f}\n"
+        f"├ 💵 Total: ₹{stats['total']:.2f}\n"
+        f"└ 💲 Saved: ₹{stats['saved']:.2f}\n\n"
+        "📅 THIS MONTH\n"
+        f"├ 🛒 Orders: {stats['month_orders']}\n"
+        f"├ 🇮🇳 UPI: ₹{stats['month_upi']:.2f}\n"
+        f"└ 💵 Total: ₹{stats['month_total']:.2f}\n\n"
+        f"🎁 {benefit_label} BENEFITS\n"
+        f"├ 💎 Special Prices: {stats['special_prices']} variants\n"
+        "├ 🏷️ Exclusive Discounts\n"
+        "└ ⚡ Priority Support\n\n"
+        f"💡 Shop now to enjoy your {benefit_label.lower()} prices!"
+    )
+
 
 def store_welcome(name="Customer", custom_message=None):
     safe=html.escape(name or "Customer")
@@ -560,8 +583,8 @@ def _format_price(value):
 
 def _user_role(user):
     if isinstance(user, dict):
-        if user.get("is_reseller"): return "reseller"
         if user.get("is_seller"): return "seller"
+        if user.get("is_reseller"): return "reseller"
     elif user is True:
         return "reseller"  # backward compatibility for old callers
     return "user"
@@ -1376,10 +1399,10 @@ async def role_upgrade_menu(call:CallbackQuery):
     reseller_pct=float(values.get("reseller_cashback_percent",SETTING_DEFAULTS["reseller_cashback_percent"]) or 0)
     balance=float((user or {}).get("wallet_balance") or 0)
     rows=[]
-    if role=="user" and seller_fee>0:
-        rows.append([InlineKeyboardButton(text=f"🛍 Upgrade to Seller · ₹{seller_fee:.2f}",callback_data="roleupgrade:confirm:seller",style="success")])
-    if role in ("user","seller") and reseller_fee>0:
+    if role=="user" and reseller_fee>0:
         rows.append([InlineKeyboardButton(text=f"👑 Upgrade to Reseller · ₹{reseller_fee:.2f}",callback_data="roleupgrade:confirm:reseller",style="success")])
+    elif role=="reseller" and seller_fee>0:
+        rows.append([InlineKeyboardButton(text=f"🛍 Update to Seller · ₹{seller_fee:.2f}",callback_data="roleupgrade:confirm:seller",style="success")])
     rows.append([InlineKeyboardButton(text="🔙 Dashboard",callback_data="home",style="primary")])
     current={"user":"Normal User","seller":"Seller","reseller":"Reseller"}[role]
     msg=(f"💎 <b>ACCOUNT ROLE UPGRADE</b>\n\nCurrent role: <b>{current}</b>\nWallet: <b>₹{balance:.2f}</b>\n\n"
@@ -1394,8 +1417,8 @@ async def role_upgrade_confirm(call:CallbackQuery):
     if role not in {"seller","reseller"}:
         await callback_answer(call,"Invalid role",show_alert=True); return
     user=await get_user(call.from_user.id); current=_user_role(user)
-    if (role=="seller" and current!="user") or (role=="reseller" and current=="reseller"):
-        await callback_answer(call,"This upgrade is not available for your current role.",show_alert=True); return
+    if (role=="seller" and current!="reseller") or (role=="reseller" and current!="user"):
+        await callback_answer(call,"Role upgrades must follow User → Reseller → Seller.",show_alert=True); return
     values=await get_bot_settings()
     fee=float(values.get(f"{role}_registration_fee",SETTING_DEFAULTS[f"{role}_registration_fee"]))
     percent=float(values.get(f"{role}_cashback_percent",SETTING_DEFAULTS[f"{role}_cashback_percent"]))
@@ -1531,13 +1554,24 @@ async def referral_claim(call:CallbackQuery):
     await call.message.edit_text("🎁 Referral reward claimed successfully!\n\nYour trial key was sent above.",reply_markup=home_keyboard())
     await callback_answer(call, "Trial key delivered!")
 
-@dp.callback_query(F.data.in_({"spin","reseller","downloads","howto","support","help"}))
+@dp.callback_query(F.data.in_({"spin","reseller","seller_dashboard","downloads","howto","support","help"}))
 async def menu_stub(call:CallbackQuery):
     if call.data=="reseller":
         user=await get_user(call.from_user.id)
-        if not user or not user.get("is_reseller"):
+        if not user or not user.get("is_reseller") or user.get("is_seller"):
             await callback_answer(call, "Reseller access is not enabled for your account.", show_alert=True)
             return
+        stats=await role_dashboard_stats(call.from_user.id, "reseller")
+        msg=render_role_dashboard(stats, "RESELLER")
+        await call.message.edit_text(msg,reply_markup=home_keyboard());await callback_answer(call);return
+    if call.data=="seller_dashboard":
+        user=await get_user(call.from_user.id)
+        if not user or not user.get("is_seller"):
+            await callback_answer(call, "Seller access is not enabled for your account.", show_alert=True)
+            return
+        stats=await role_dashboard_stats(call.from_user.id, "seller")
+        msg=render_role_dashboard(stats, "SELLER")
+        await call.message.edit_text(msg,reply_markup=home_keyboard());await callback_answer(call);return
     if call.data=="support":msg="🎫 ━━ SUPPORT CENTER ━━ 🎫\n━━━━━━━━━━━━━━━━━━━━━━\n\nNeed help? We're here for you! 💬\nContact with "+html.escape(await setting_value("support_username"))+"\n━━━━━━━━━━━━━━━━━━━━━"
     elif call.data=="downloads":
         msg="📥 <b>DOWNLOAD FILES</b>\n\nJoin our official channel to access available files and updates."
@@ -1552,7 +1586,7 @@ async def menu_stub(call:CallbackQuery):
             [InlineKeyboardButton(text="🔙 Back",callback_data="home",style="primary")]
         ])
         await call.message.edit_text(msg,reply_markup=kb);await callback_answer(call);return
-    else:msg={"spin":"🎰 Lucky Spin will be available soon.","reseller":"⚡ Contact support to activate reseller access.","help":"Contact support at "+html.escape(await setting_value("support_username"))+" for order and delivery help."}[call.data]
+    else:msg={"spin":"🎰 Lucky Spin will be available soon.","reseller":"⚡ Reseller dashboard.","seller_dashboard":"💎 Seller dashboard.","help":"Contact support at "+html.escape(await setting_value("support_username"))+" for order and delivery help."}[call.data]
     await call.message.edit_text(msg,reply_markup=home_keyboard());await callback_answer(call, )
 
 @dp.callback_query(F.data=="home")
@@ -1795,7 +1829,7 @@ async def admin_user_profile(call:CallbackQuery):
         [InlineKeyboardButton(text="➕ Add Balance",callback_data=f"admwallet:credit:{uid}",style="success"),
          InlineKeyboardButton(text="➖ Deduct Balance",callback_data=f"admwallet:debit:{uid}",style="danger")],
         [InlineKeyboardButton(text=f"🚫 {action} user",callback_data=f"admban:{uid}:{0 if u['is_banned'] else 1}", style="primary")],
-        [InlineKeyboardButton(text=f"🛍 Toggle seller",callback_data=f"admseller:{uid}:{0 if u.get('is_seller') else 1}", style="primary")],
+        *([[InlineKeyboardButton(text="🛍 Update to Seller",callback_data=f"admseller:{uid}:1", style="primary")]] if u.get('is_reseller') and not u.get('is_seller') else ([[InlineKeyboardButton(text="🛍 Remove Seller",callback_data=f"admseller:{uid}:0", style="primary")]] if u.get('is_seller') else [])),
         [InlineKeyboardButton(text="👑 Toggle reseller",callback_data=f"admres:{uid}:{0 if u['is_reseller'] else 1}", style="primary")]
     ])
     role_label="Reseller" if u['is_reseller'] else ("Seller" if u.get('is_seller') else "Customer")
@@ -1854,7 +1888,7 @@ async def seller_add_button(call:CallbackQuery,state:FSMContext):
     if not is_admin(call.from_user.id): await callback_answer(call,"Admin access required",show_alert=True); return
     await state.set_state(AdminState.admin_input)
     await state.update_data(admin_action="seller")
-    await call.message.answer("Send the Telegram user ID to grant Seller access. The user must already have started the bot.")
+    await call.message.answer("Send the Telegram user ID to upgrade an existing Reseller to Seller. Direct User → Seller assignment is not allowed.")
     await callback_answer(call)
 
 @dp.callback_query(F.data.startswith("admseller:"))
@@ -1862,10 +1896,12 @@ async def admin_toggle_seller(call:CallbackQuery):
     if not is_admin(call.from_user.id): await callback_answer(call,"Admin only",show_alert=True); return
     try: _,uid_s,enabled_s=call.data.split(":",2); uid=int(uid_s); enabled=bool(int(enabled_s))
     except ValueError: await callback_answer(call,"Invalid user",show_alert=True); return
-    await set_seller(uid,enabled)
+    ok=await set_seller(uid,enabled)
+    if not ok:
+        await callback_answer(call,"Only an existing Reseller can be upgraded to Seller.",show_alert=True); return
     await admin_log(call.from_user.id,"SELLER_TOGGLE",f"{uid}={enabled}")
     await callback_answer(call,"Seller role updated",show_alert=True)
-    await call.message.answer("Seller access enabled." if enabled else "Seller access disabled.",reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="👤 Refresh user",callback_data=f"admuser:{uid}")]]))
+    await call.message.answer("Seller access enabled. The account has been moved from Reseller List to Seller List." if enabled else "Seller access disabled.",reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="👤 Refresh user",callback_data=f"admuser:{uid}")]]))
 
 @dp.callback_query(F.data.startswith("admres:"))
 async def admin_res_toggle(call:CallbackQuery):
@@ -2511,8 +2547,10 @@ async def admin_button_input(message:Message,state:FSMContext):
         elif action=="seller":
             uid=int(raw);u=await admin_user(uid)
             if not u: await message.answer("User not found. Ask the user to start the bot first, then send their Telegram ID again."); return
+            if not u.get("is_reseller") or u.get("is_seller"):
+                await message.answer("A user must first become a Reseller before being upgraded to Seller. This account is not currently an eligible Reseller.",reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="👤 View User Details",callback_data=f"admuser:{uid}")],[InlineKeyboardButton(text="👑 Reseller List",callback_data="adm:resellers")]])); return
             await set_seller(uid,True); await admin_log(message.from_user.id,"SELLER_GRANT",str(uid))
-            await message.answer(f"✅ Seller access enabled for <code>{uid}</code>.",reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="👤 View Seller Details",callback_data=f"admuser:{uid}")],[InlineKeyboardButton(text="🛍 Seller List",callback_data="adm:sellers")],[InlineKeyboardButton(text="🏠 Admin Menu",callback_data="stk:admin")]]))
+            await message.answer(f"✅ Seller access enabled for <code>{uid}</code>. They have been moved from Reseller to Seller.",reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="👤 View Seller Details",callback_data=f"admuser:{uid}")],[InlineKeyboardButton(text="🛍 Seller List",callback_data="adm:sellers")],[InlineKeyboardButton(text="🏠 Admin Menu",callback_data="stk:admin")]]))
         elif action=="coupon":
             code,discount,limit=[x.strip() for x in raw.split("|")];ok=await create_coupon(code,int(discount),int(limit))
             await message.answer("✅ Coupon created." if ok else "Coupon already exists or input is invalid.",reply_markup=admin_keyboard())
@@ -3413,7 +3451,7 @@ async def run_webhook_server():
             if response.status>=400 or not isinstance(payload,dict) or payload.get("ok") is not True:
                 return web.json_response({"ok":False,"error":"catalog_fetch_failed"},status=502)
             products=((payload.get("data") or {}).get("products") or [])
-            preview=await preview_adminshops_catalog_products(products,game=str(body.get("game") or "Free Fire").strip()[:80] or "Free Fire",selected_ids=selected if isinstance(selected,list) else None)
+            preview=await preview_adminshops_catalog_products(products,game=str(body.get("game") or "Free Fire").strip()[:80] or "Free Fire",selected_ids=selected if isinstance(selected,list) else None,price_sources=body.get("price_sources"),price_adjustments=body.get("price_adjustments"))
             return web.json_response({"ok":True,"data":preview})
         except Exception:
             log.exception("Central Manager preview failed")
@@ -3437,7 +3475,7 @@ async def run_webhook_server():
                     if response.status>=400 or not isinstance(payload,dict) or payload.get("ok") is not True:
                         return web.json_response({"ok":False,"error":"catalog_fetch_failed"},status=502)
             products=((payload.get("data") or {}).get("products") or [])
-            result=await import_adminshops_catalog_products(products,game=game,selected_ids=selected if isinstance(selected,list) else None)
+            result=await import_adminshops_catalog_products(products,game=game,selected_ids=selected if isinstance(selected,list) else None,price_sources=body.get("price_sources"),price_adjustments=body.get("price_adjustments"))
             return web.json_response({"ok":True,"data":result})
         except Exception:
             log.exception("Central Manager listing apply failed")
