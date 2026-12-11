@@ -17,7 +17,7 @@ from db import (init_db, close_db, is_user_banned, get_or_create_user, list_cate
                 list_orders, get_user, pay_wallet, expire_order, dashboard_stats, search_users,
                 admin_orders as db_admin_orders, admin_user, admin_users_overview, admin_users_page, set_banned, adjust_wallet, wallet_history, admin_stock_summary,
                 set_reseller, set_seller, upgrade_user_role, set_key_status, preview_adminshops_catalog_products, import_adminshops_catalog_products, set_adminshops_launch, complete_adminshops_glory_order, refund_adminshops_glory_failed, list_pending_glory_orders, set_reseller_pricing, edit_product, deactivate_product, create_coupon, set_user_phone,
-                set_bot_setting, get_bot_settings, recent_admin_logs, admin_log, record_refund, refund_history, list_keys, user_order_stats, list_resellers, list_coupons, update_coupon, delete_coupon, set_product_maintenance, find_duplicate_stock_keys, remove_stock_key, delete_category_admin, delete_product_admin,
+                set_bot_setting, get_bot_settings, recent_admin_logs, admin_log, record_refund, refund_history, list_keys, user_order_stats, list_resellers, list_sellers, list_coupons, update_coupon, delete_coupon, set_product_maintenance, find_duplicate_stock_keys, remove_stock_key, delete_category_admin, delete_product_admin,
                 attach_referrer, award_referral_after_purchase, referral_stats, claim_referral_reward, add_referral_stock, health_check, admin_all_products, admin_all_plans, edit_plan_admin, deactivate_plan_admin, add_or_update_customer_plan, update_reseller_price_by_duration, bulk_customer_plan_prices, bulk_reseller_plan_prices, set_plan_adminshops_pid, bulk_set_adminshops_pids, claim_adminshops_generation, mark_adminshops_pending, complete_adminshops_order, refund_adminshops_pending, refund_adminshops_out_of_stock, reopen_adminshops_delivery_failed, list_adminshops_pending_orders, broadcast_user_ids, claim_purchase_broadcast, finish_purchase_broadcast, rename_category_admin, category_products_admin, create_category_admin, add_plans_bulk, payment_reconciliation, search_catalog, list_games, create_game, rename_game, archive_game, central_manager_inventory, central_manager_roles, central_manager_set_role, central_manager_move_products)
 from famgateway import create_qr as fam_create_qr, verify_payment as fam_verify_payment, close_famgateway_session
 
@@ -463,7 +463,8 @@ def admin_keyboard():
         [InlineKeyboardButton(text="💰 Wallet",callback_data="adm:wallet", style="primary"),InlineKeyboardButton(text="📦 Products",callback_data="adm:products", style="primary")],
         [InlineKeyboardButton(text="🔑 Key Stock",callback_data="adm:stock", style="primary"),InlineKeyboardButton(text="🎁 Reward Key Stock",callback_data="rewardstock:menu", style="primary")],
         [InlineKeyboardButton(text="💳 Payments",callback_data="adm:payments", style="success")],
-        [InlineKeyboardButton(text="👑 Resellers",callback_data="adm:resellers", style="primary"),InlineKeyboardButton(text="📢 Broadcast",callback_data="adm:broadcast", style="primary")],
+        [InlineKeyboardButton(text="🛍 Sellers",callback_data="adm:sellers", style="primary"),InlineKeyboardButton(text="👑 Resellers",callback_data="adm:resellers", style="primary")],
+        [InlineKeyboardButton(text="📢 Broadcast",callback_data="adm:broadcast", style="primary")],
         [InlineKeyboardButton(text="🎟️ Coupons",callback_data="adm:coupons", style="primary"),InlineKeyboardButton(text="⚙️ Settings",callback_data="adm:settings", style="primary")],
         [InlineKeyboardButton(text="⏳ Pending Orders",callback_data="adm:pendingorders", style="primary"),InlineKeyboardButton(text="🧾 Payment Check",callback_data="adm:paymentcheck", style="success")],
         [InlineKeyboardButton(text="🆔 PID Products",callback_data="adm:pidproducts", style="primary")],
@@ -592,7 +593,17 @@ def plan_keyboard(product,user=None):
     rows=[]
     for plan in product['plans']:
         value=_role_price(plan,user)
-        label=f"🔑 [{plan['duration']}] » {f'₹{value:.2f}' if value is not None else 'Not Set'}"
+        role=_user_role(user)
+        seller_price=float(plan.get("seller_price_inr") or 0)
+        normal_price=float(plan.get("price_inr") or 0)
+        if role=="user":
+            suffix=f" (Seller ₹{seller_price:g})" if seller_price>0 else ""
+        elif role=="reseller":
+            suffix=f" (Seller ₹{seller_price:g})" if seller_price>0 else ""
+        else:
+            saving=max(0,normal_price-(value or 0))
+            suffix=f" (save ₹{saving:g})" if saving>0 else ""
+        label=f"🔑 [{plan['duration']}] » {f'₹{value:.2f}' if value is not None else 'Not Set'}{suffix}"
         rows.append([InlineKeyboardButton(text=label,callback_data=f"plan:{plan['id']}", style="primary")])
     rows.append([InlineKeyboardButton(text="🔙 Back to Shop",callback_data="shop", style="primary")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
@@ -1633,6 +1644,11 @@ async def admin_menu(call:CallbackQuery,state:FSMContext):
             try: await call.message.edit_text("⚠️ <b>Payments could not be loaded.</b>\n\nThe database query failed. Please tap Try Again; if it continues, check the bot logs.",reply_markup=kb)
             except Exception: await call.message.answer("⚠️ Payments could not be loaded. Please tap Payments again or check the bot logs.",reply_markup=kb)
         await callback_answer(call);return
+    elif section=="sellers":
+        rows=await list_sellers(100)
+        kb=[[InlineKeyboardButton(text=f"🛍 {r['full_name'] or r['user_id']} · {r['user_id']}",callback_data=f"admuser:{r['user_id']}", style="primary")] for r in rows]
+        kb += [[InlineKeyboardButton(text="➕ Add Seller by Telegram ID",callback_data="admseller:add", style="success")], [InlineKeyboardButton(text="🔎 Search Seller",callback_data="admsellers:search", style="primary")], [InlineKeyboardButton(text="🔄 Refresh",callback_data="adm:sellers", style="primary")], [InlineKeyboardButton(text="🏠 Admin Menu",callback_data="stk:admin", style="primary")]]
+        await call.message.edit_text("🛍 <b>SELLER MANAGEMENT</b>\nSelect a seller to view wallet, purchases and role details, or add a seller by Telegram ID.",reply_markup=InlineKeyboardMarkup(inline_keyboard=kb)); await callback_answer(call); return
     elif section=="resellers":
         rows=await list_resellers(50)
         kb=[[InlineKeyboardButton(text=f"👑 {r['full_name'] or r['user_id']} · {r['user_id']}",callback_data=f"admres:{r['user_id']}:0", style="primary")] for r in rows]
@@ -1703,6 +1719,7 @@ async def admin_payment_detail(call:CallbackQuery):
 async def admin_users_search_start(call:CallbackQuery,state:FSMContext):
     if not is_admin(call.from_user.id): await callback_answer(call,"Admin access required",show_alert=True);return
     await state.set_state(AdminState.search_user)
+    await state.update_data(search_scope="users")
     await call.message.answer("🔎 <b>Search User</b>\nSend a Telegram ID, username, or name to search. Use /cancel to stop.")
     await callback_answer(call)
 
@@ -1758,13 +1775,15 @@ async def admin_users_all_page(call:CallbackQuery):
 @dp.message(AdminState.search_user,F.text)
 async def admin_user_search(message:Message,state:FSMContext):
     if not is_admin(message.from_user.id):return
-    term=message.text.strip();rows=await search_users(term)
+    term=message.text.strip();data=await state.get_data();scope=data.get("search_scope")
+    rows=await search_users(term)
     await state.clear()
-    if not rows:await message.answer("No matching users.",reply_markup=admin_keyboard());return
+    if scope=="sellers": rows=[u for u in rows if u.get("is_seller") and not u.get("is_reseller")]
+    if not rows:await message.answer("No matching sellers." if scope=="sellers" else "No matching users.",reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🔙 Seller Management" if scope=="sellers" else "🏠 Admin Menu",callback_data="adm:sellers" if scope=="sellers" else "stk:admin")]]));return
     for u in rows:
         uname=("@"+u['username']) if u['username'] else "no username"
         kb=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="View profile",callback_data=f"admuser:{u['user_id']}", style="primary")]])
-        await message.answer(f"👤 <b>{html.escape(u['full_name'] or 'User')}</b> · {uname}\nID <code>{u['user_id']}</code> · Wallet ₹{u['wallet_balance']:.2f} · {'BANNED' if u['is_banned'] else 'Active'}",reply_markup=kb)
+        await message.answer(f"{'🛍 <b>Seller</b>' if scope=='sellers' else '👤'} <b>{html.escape(u['full_name'] or 'User')}</b> · {uname}\nID <code>{u['user_id']}</code> · Wallet ₹{u['wallet_balance']:.2f} · {'BANNED' if u['is_banned'] else 'Active'}",reply_markup=kb)
 
 @dp.callback_query(F.data.startswith("admuser:"))
 async def admin_user_profile(call:CallbackQuery):
@@ -1821,6 +1840,22 @@ async def reseller_add_button(call:CallbackQuery,state:FSMContext):
     if not is_admin(call.from_user.id): await callback_answer(call,"Admin only",show_alert=True); return
     await state.set_state(AdminState.admin_input); await state.update_data(admin_action="reseller")
     await call.message.answer("Send the Telegram user ID to grant reseller access."); await callback_answer(call)
+
+@dp.callback_query(F.data=="admsellers:search")
+async def admin_sellers_search_start(call:CallbackQuery,state:FSMContext):
+    if not is_admin(call.from_user.id): await callback_answer(call,"Admin access required",show_alert=True);return
+    await state.set_state(AdminState.search_user)
+    await state.update_data(search_scope="sellers")
+    await call.message.answer("🔎 <b>Search Seller</b>\nSend Telegram ID, username, or name. Use /cancel to stop.")
+    await callback_answer(call)
+
+@dp.callback_query(F.data=="admseller:add")
+async def seller_add_button(call:CallbackQuery,state:FSMContext):
+    if not is_admin(call.from_user.id): await callback_answer(call,"Admin access required",show_alert=True); return
+    await state.set_state(AdminState.admin_input)
+    await state.update_data(admin_action="seller")
+    await call.message.answer("Send the Telegram user ID to grant Seller access. The user must already have started the bot.")
+    await callback_answer(call)
 
 @dp.callback_query(F.data.startswith("admseller:"))
 async def admin_toggle_seller(call:CallbackQuery):
@@ -2473,6 +2508,11 @@ async def admin_button_input(message:Message,state:FSMContext):
             if not u:await message.answer("User not found. Send another ID.");return
             enabled=not bool(u["is_reseller"]);await set_reseller(uid,enabled);await admin_log(message.from_user.id,"RESELLER_TOGGLE",f"{uid}={enabled}")
             await message.answer(f"✅ Reseller access {'enabled' if enabled else 'disabled'} for {uid}.",reply_markup=admin_keyboard())
+        elif action=="seller":
+            uid=int(raw);u=await admin_user(uid)
+            if not u: await message.answer("User not found. Ask the user to start the bot first, then send their Telegram ID again."); return
+            await set_seller(uid,True); await admin_log(message.from_user.id,"SELLER_GRANT",str(uid))
+            await message.answer(f"✅ Seller access enabled for <code>{uid}</code>.",reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="👤 View Seller Details",callback_data=f"admuser:{uid}")],[InlineKeyboardButton(text="🛍 Seller List",callback_data="adm:sellers")],[InlineKeyboardButton(text="🏠 Admin Menu",callback_data="stk:admin")]]))
         elif action=="coupon":
             code,discount,limit=[x.strip() for x in raw.split("|")];ok=await create_coupon(code,int(discount),int(limit))
             await message.answer("✅ Coupon created." if ok else "Coupon already exists or input is invalid.",reply_markup=admin_keyboard())

@@ -1180,7 +1180,7 @@ async def preview_adminshops_catalog_products(products, game="Free Fire", select
             if existing and str(existing.listing_source or "MANUAL").upper()!="API":
                 summary["skipped_manual_products"].append(name); continue
             category=existing.category if existing else _infer_adminshops_category(items[0])
-            product_info={"product_name":name,"category":category,"needs_guild_id":any(bool(x.get("needs_guild_id") or "GLORY" in name.upper()) for x in items),"plans":[]}
+            product_info={"product_name":name,"category":category,"maintenance":any(x.get("disabled") is True for x in items),"needs_guild_id":any(bool(x.get("needs_guild_id") or "GLORY" in name.upper()) for x in items),"plans":[]}
             has_new=False
             for item in items:
                 pid=str(item.get("product_id")); duration=str(item.get("duration") or "").strip()
@@ -1236,6 +1236,9 @@ async def import_adminshops_catalog_products(products, game="Free Fire", selecte
                     result["skipped_products"].append(name); continue
                 created_for_product=0
                 updated_for_product=0
+                api_maintenance=any(item.get("disabled") is True for item in items)
+                if existing is not None and str(existing.listing_source or "MANUAL").upper()=="API":
+                    existing.maintenance=api_maintenance
                 for item in items:
                     pid=str(item.get("product_id"))
                     duration=str(item.get("duration") or "").strip()
@@ -1266,13 +1269,14 @@ async def import_adminshops_catalog_products(products, game="Free Fire", selecte
                         existing_plan.seller_price_inr=seller
                         existing_plan.reseller_price_inr=reseller
                         existing_plan.needs_guild_id=bool(item.get("needs_guild_id") or "GLORY" in name.upper())
+                        owner.maintenance=api_maintenance
                         updated_for_product+=1; result["updated_plans"]+=1
                         continue
 
                     if existing is None:
                         category=_infer_adminshops_category(item)
                         await s.execute(text("INSERT INTO product_categories (game,name) VALUES (:game,:name) ON CONFLICT DO NOTHING"),{"game":game,"name":category})
-                        existing=Product(name=name,description="",price_inr=0,active=True,category=category,game=game,maintenance=False,listing_source="API")
+                        existing=Product(name=name,description="",price_inr=0,active=True,category=category,game=game,maintenance=api_maintenance,listing_source="API")
                         s.add(existing); await s.flush(); result["created_products"]+=1
                     duplicate_duration=await s.scalar(select(ProductPlan.id).where(
                         ProductPlan.product_id==existing.id,
@@ -1751,6 +1755,13 @@ async def category_products_admin(name, game="Free Fire"):
 async def list_resellers(limit=50):
     async with Session() as s:
         rows=(await s.scalars(select(User).where(User.is_reseller==True).order_by(User.created_at.desc()).limit(limit))).all()
+        return [{"user_id":u.user_id,"username":u.username,"full_name":u.full_name,"wallet_balance":float(u.wallet_balance or 0)} for u in rows]
+
+
+async def list_sellers(limit=100):
+    """Return registered seller accounts, excluding reseller accounts."""
+    async with Session() as s:
+        rows=(await s.scalars(select(User).where(User.is_seller==True, User.is_reseller==False).order_by(User.created_at.desc()).limit(limit))).all()
         return [{"user_id":u.user_id,"username":u.username,"full_name":u.full_name,"wallet_balance":float(u.wallet_balance or 0)} for u in rows]
 
 async def list_coupons(limit=50):
