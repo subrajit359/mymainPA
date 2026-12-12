@@ -17,7 +17,7 @@ from db import (init_db, close_db, is_user_banned, get_or_create_user, list_cate
                 list_orders, get_user, pay_wallet, expire_order, dashboard_stats, search_users, role_dashboard_stats,
                 admin_orders as db_admin_orders, admin_user, admin_users_overview, admin_users_page, set_banned, adjust_wallet, wallet_history, admin_stock_summary,
                 set_reseller, set_seller, upgrade_user_role, set_key_status, preview_adminshops_catalog_products, import_adminshops_catalog_products, set_adminshops_launch, complete_adminshops_glory_order, refund_adminshops_glory_failed, list_pending_glory_orders, set_reseller_pricing, edit_product, deactivate_product, create_coupon, set_user_phone,
-                set_bot_setting, get_bot_settings, recent_admin_logs, admin_log, record_refund, refund_history, list_keys, user_order_stats, list_resellers, list_sellers, list_coupons, update_coupon, delete_coupon, set_product_maintenance, find_duplicate_stock_keys, remove_stock_key, delete_category_admin, delete_product_admin,
+                set_bot_setting, get_bot_settings, get_effective_role_snapshot, recent_admin_logs, admin_log, record_refund, refund_history, list_keys, user_order_stats, list_resellers, list_sellers, list_coupons, update_coupon, delete_coupon, set_product_maintenance, find_duplicate_stock_keys, remove_stock_key, delete_category_admin, delete_product_admin,
                 attach_referrer, award_referral_after_purchase, referral_stats, claim_referral_reward, add_referral_stock, health_check, admin_all_products, admin_all_plans, edit_plan_admin, deactivate_plan_admin, add_or_update_customer_plan, update_reseller_price_by_duration, bulk_customer_plan_prices, bulk_reseller_plan_prices, set_plan_adminshops_pid, bulk_set_adminshops_pids, claim_adminshops_generation, mark_adminshops_pending, complete_adminshops_order, refund_adminshops_pending, refund_adminshops_out_of_stock, reopen_adminshops_delivery_failed, list_adminshops_pending_orders, broadcast_user_ids, claim_purchase_broadcast, finish_purchase_broadcast, rename_category_admin, migrate_nonroot_category_name, category_products_admin, create_category_admin, add_plans_bulk, payment_reconciliation, search_catalog, list_games, create_game, rename_game, archive_game, central_manager_inventory, central_manager_roles, central_manager_set_role, central_manager_move_products)
 from famgateway import create_qr as fam_create_qr, verify_payment as fam_verify_payment, close_famgateway_session
 
@@ -46,11 +46,44 @@ ROLE_BANNERS = {
 async def send_role_banner(user_id: int, role: str, event: str):
     filename = ROLE_BANNERS.get((role, event))
     if not filename:
-        return
+        return False
+    path = os.path.join(ROLE_BANNER_DIR, filename)
+    if not os.path.isfile(path):
+        log.error("Role banner file is missing: %s", path)
+        return False
     try:
-        await bot.send_photo(chat_id=user_id, photo=FSInputFile(os.path.join(ROLE_BANNER_DIR, filename)))
+        await bot.send_photo(chat_id=user_id, photo=FSInputFile(path))
+        return True
     except Exception:
         log.exception("Could not send %s %s banner to user %s", role, event, user_id)
+        return False
+
+
+async def notify_effective_role_transitions(before, after):
+    """Send banners only for real effective-role transitions after a threshold edit."""
+    sent = 0
+    failed = 0
+    for user_id, old_role in before.items():
+        new_role = after.get(user_id, "user")
+        if old_role == new_role:
+            continue
+        events = []
+        if old_role == "seller":
+            events.append(("seller", "deactivated"))
+            if new_role == "reseller":
+                events.append(("reseller", "reactivated"))
+        elif old_role == "reseller" and new_role == "user":
+            events.append(("reseller", "deactivated"))
+        elif new_role == "seller":
+            events.append(("seller", "reactivated"))
+        elif new_role == "reseller":
+            events.append(("reseller", "reactivated"))
+        for role, event in events:
+            if await send_role_banner(user_id, role, event):
+                sent += 1
+            else:
+                failed += 1
+    return sent, failed
 
 
 class CheckoutState(StatesGroup):
@@ -2700,7 +2733,11 @@ async def admin_button_input(message:Message,state:FSMContext):
         elif action=="reseller":
             uid=int(raw);u=await admin_user(uid)
             if not u:await message.answer("User not found. Send another ID.");return
-            enabled=not bool(u["is_reseller"]);await set_reseller(uid,enabled);await admin_log(message.from_user.id,"RESELLER_TOGGLE",f"{uid}={enabled}")
+            enabled=not bool(u["is_reseller"])
+            changed=await set_reseller(uid,enabled)
+            if not changed:
+                await message.answer("Reseller role could not be updated. Check the user's current role.",reply_markup=admin_keyboard());return
+            await admin_log(message.from_user.id,"RESELLER_TOGGLE",f"{uid}={enabled}")
             await send_role_banner(uid, "reseller", "upgraded" if enabled else "deactivated")
             await message.answer(f"✅ Reseller access {'enabled' if enabled else 'disabled'} for {uid}.",reply_markup=admin_keyboard())
         elif action=="seller":
@@ -2708,7 +2745,10 @@ async def admin_button_input(message:Message,state:FSMContext):
             if not u: await message.answer("User not found. Ask the user to start the bot first, then send their Telegram ID again."); return
             if not u.get("is_reseller") or u.get("is_seller"):
                 await message.answer("A user must first become a Reseller before being upgraded to Seller. This account is not currently an eligible Reseller.",reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="👤 View User Details",callback_data=f"admuser:{uid}")],[InlineKeyboardButton(text="👑 Reseller List",callback_data="adm:resellers")]])); return
-            await set_seller(uid,True); await admin_log(message.from_user.id,"SELLER_GRANT",str(uid))
+            changed=await set_seller(uid,True)
+            if not changed:
+                await message.answer("Seller role could not be updated. Refresh the user's role and try again.",reply_markup=admin_keyboard());return
+            await admin_log(message.from_user.id,"SELLER_GRANT",str(uid))
             await send_role_banner(uid, "seller", "upgraded")
             await message.answer(f"✅ Seller access enabled for <code>{uid}</code>. They have been moved from Reseller to Seller.",reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="👤 View Seller Details",callback_data=f"admuser:{uid}")],[InlineKeyboardButton(text="🛍 Seller List",callback_data="adm:sellers")],[InlineKeyboardButton(text="🏠 Admin Menu",callback_data="stk:admin",style="danger")]]))
         elif action=="coupon":
@@ -2804,8 +2844,18 @@ async def admin_button_input(message:Message,state:FSMContext):
                 amount=float(value)
                 if not math.isfinite(amount) or not 0<=amount<=100: raise ValueError("Cashback percentage must be between 0 and 100.")
                 value=f"{amount:.2f}"
-            await set_bot_setting(key,value);await admin_log(message.from_user.id,"SETTING_UPDATE",f"{key}={value}")
-            await message.answer("✅ Setting updated.",reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⚙️ Back to Settings",callback_data="adm:settings",style="danger")]]))
+            role_threshold_changed = key in {"seller_min_wallet_balance", "reseller_min_wallet_balance"}
+            before_roles = await get_effective_role_snapshot() if role_threshold_changed else None
+            await set_bot_setting(key,value)
+            sent_banners = failed_banners = 0
+            if role_threshold_changed:
+                after_roles = await get_effective_role_snapshot()
+                sent_banners, failed_banners = await notify_effective_role_transitions(before_roles or {}, after_roles)
+            await admin_log(message.from_user.id,"SETTING_UPDATE",f"{key}={value}; role_banners_sent={sent_banners}; role_banners_failed={failed_banners}")
+            confirmation = "✅ Setting updated."
+            if role_threshold_changed:
+                confirmation += f"\n\nRole changes detected: {sent_banners + failed_banners} banner event(s).\n✅ Sent: {sent_banners}\n⚠️ Failed: {failed_banners}"
+            await message.answer(confirmation,reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⚙️ Back to Settings",callback_data="adm:settings",style="danger")]]))
         await state.clear()
     except (ValueError,TypeError) as exc:
         await message.answer(f"Invalid input: {html.escape(str(exc) or 'Please use the format shown above.')}")
@@ -3387,8 +3437,14 @@ async def admin_wallet(message:Message):
 @dp.message(Command("setreseller"))
 async def set_reseller_command(message:Message):
     if not is_admin(message.from_user.id):return
-    from db import set_reseller
-    try:uid=int(message.text.partition(" ")[2]);await set_reseller(uid,True);await admin_log(message.from_user.id,"RESELLER_ENABLE",str(uid));await send_role_banner(uid, "reseller", "upgraded");await message.answer(f"Reseller enabled for user {uid}.")
+    try:
+        uid=int(message.text.partition(" ")[2])
+        changed=await set_reseller(uid,True)
+        if not changed:
+            await message.answer("Could not enable Reseller. User may not exist or may already be a Seller.");return
+        await admin_log(message.from_user.id,"RESELLER_ENABLE",str(uid))
+        await send_role_banner(uid, "reseller", "upgraded")
+        await message.answer(f"Reseller enabled for user {uid}.")
     except ValueError:await message.answer("Usage: /setreseller USER_ID")
 
 @dp.message(Command("walletadjust"))
@@ -3471,7 +3527,14 @@ async def admin_seller_price(message:Message):
 @dp.message(Command("unreseller"))
 async def admin_unreseller(message:Message):
     if not is_admin(message.from_user.id):return
-    try:uid=int(message.text.partition(" ")[2]);await set_reseller(uid,False);await admin_log(message.from_user.id,"RESELLER_DISABLE",str(uid));await send_role_banner(uid, "reseller", "deactivated");await message.answer("Reseller deactivated.")
+    try:
+        uid=int(message.text.partition(" ")[2])
+        changed=await set_reseller(uid,False)
+        if not changed:
+            await message.answer("Could not deactivate Reseller. User was not found.");return
+        await admin_log(message.from_user.id,"RESELLER_DISABLE",str(uid))
+        await send_role_banner(uid, "reseller", "deactivated")
+        await message.answer("Reseller deactivated.")
     except ValueError:await message.answer("Usage: /unreseller USER_ID")
 
 @dp.message(Command("coupon"))
@@ -3722,7 +3785,17 @@ async def run_webhook_server():
     async def central_set_role(request):
         if not await central_auth(request): return web.json_response({"ok":False,"error":"unauthorized"},status=401)
         try:
-            body=await request.json(); ok=await central_manager_set_role(int(request.match_info["user_id"]),body.get("role"))
+            body=await request.json()
+            uid=int(request.match_info["user_id"])
+            target_role=str(body.get("role") or "").strip().lower()
+            before_user=await get_user(uid)
+            ok=await central_manager_set_role(uid,target_role)
+            if ok and before_user:
+                old_role=before_user.get("effective_role", "user")
+                if target_role in {"seller", "reseller"}:
+                    await send_role_banner(uid,target_role,"upgraded")
+                elif old_role in {"seller", "reseller"}:
+                    await send_role_banner(uid,old_role,"deactivated")
             return web.json_response({"ok":bool(ok)})
         except Exception as exc:return web.json_response({"ok":False,"error":str(exc)},status=400)
 

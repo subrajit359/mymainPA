@@ -366,6 +366,37 @@ async def get_user(user_id):
             "is_banned":u.is_banned,"phone":u.phone
         }
 
+
+async def get_effective_role_snapshot():
+    """Return each user's effective role in one DB pass for threshold-change comparisons."""
+    async with Session() as s:
+        users = (await s.scalars(select(User).order_by(User.user_id))).all()
+        settings = {
+            row.key: row.value
+            for row in (await s.scalars(select(BotSetting).where(BotSetting.key.in_(
+                ("seller_min_wallet_balance", "reseller_min_wallet_balance")
+            )))).all()
+        }
+        try:
+            seller_min = max(0.0, float(settings.get("seller_min_wallet_balance", 0) or 0))
+            reseller_min = max(0.0, float(settings.get("reseller_min_wallet_balance", 0) or 0))
+        except (TypeError, ValueError):
+            seller_min = reseller_min = 0.0
+        snapshot = {}
+        for user in users:
+            try:
+                balance = float(user.wallet_balance or 0)
+            except (TypeError, ValueError):
+                balance = 0.0
+            if user.is_seller:
+                role = "seller" if balance >= max(seller_min, reseller_min) else ("reseller" if balance >= reseller_min else "user")
+            elif user.is_reseller and balance >= reseller_min:
+                role = "reseller"
+            else:
+                role = "user"
+            snapshot[int(user.user_id)] = role
+        return snapshot
+
 async def is_user_banned(user_id):
     async with Session() as s:
         value = await s.scalar(select(User.is_banned).where(User.user_id == user_id))
